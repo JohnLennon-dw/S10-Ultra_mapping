@@ -20,6 +20,7 @@ which is included as part of this source code package.
 #include <nav_msgs/msg/odometry.hpp>
 #include <utils/so3_math.h>
 #include <fstream>
+#include <chrono>
 extern const bool time_list(PointType &x, PointType &y);
 
 /// *************IMU Process and undistortion
@@ -42,6 +43,11 @@ public:
   void set_acc_bias_cov(const V3D &b_a);
   void set_inv_expo_cov(const double &inv_expo);
   void set_imu_init_frame_num(const int &num);
+  void set_startup_logging(bool enabled);
+  void configure_undistort_diagnostics(bool enabled,
+                                       int log_interval_ms,
+                                       double trigger_rotation_deg,
+                                       double trigger_point_offset_m);
   void disable_imu();
   void disable_gravity_est();
   void disable_bias_est();
@@ -86,6 +92,13 @@ private:
   bool gravity_est_en = true;
   bool ba_bg_est_en = true;
   bool exposure_estimate_en = true;
+  bool log_startup_status = false;
+  bool undistort_diagnostics_enabled = false;
+  int undistort_diagnostics_log_interval_ms = 1000;
+  double undistort_trigger_rotation_deg = 5.0;
+  double undistort_trigger_point_offset_m = 0.2;
+  std::chrono::steady_clock::time_point last_undistort_diag_log_time;
+  bool undistort_diag_log_initialized = false;
 };
 typedef std::shared_ptr<ImuProcess> ImuProcessPtr;
 #endif

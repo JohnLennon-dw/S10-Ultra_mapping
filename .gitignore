@@ -1,2 +1,34 @@
-Log/*
-build/*
+# ROS 2 / colcon workspace artifacts
+build/
+install/
+log/
+
+# Python caches
+__pycache__/
+*.pyc
+*.pyo
+
+# Runtime logs and local debug outputs
+*.log
+tmp.json
+node-*
+Log/*.txt
+
+# Test and tool caches
+.pytest_cache/
+.cache/
+
+# Local datasets / bag captures
+*.bag
+*.db3
+*.mcap
+
+# Patch and merge leftovers
+*.orig
+*.rej
+
+# Editor / OS temporary files
+*~
+*.swp
+*.swo
+.DS_Store

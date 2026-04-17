@@ -11,17 +11,152 @@ which is included as part of this source code package.
 */
 
 #include "preprocess.h"
+#include <algorithm>
+#include <cstdint>
+#include <cstring>
+#include <sstream>
+
+namespace
+{
+using PointField = sensor_msgs::msg::PointField;
+
+const char *toString(const PointTimeSortMode mode)
+{
+  switch (mode)
+  {
+  case PointTimeSortMode::kAuto:
+    return "auto";
+  case PointTimeSortMode::kAlways:
+    return "always";
+  }
+  return "auto";
+}
+
+const char *toString(const PointTimeNormalizationMode mode)
+{
+  switch (mode)
+  {
+  case PointTimeNormalizationMode::kOff:
+    return "off";
+  case PointTimeNormalizationMode::kAlways:
+    return "always";
+  case PointTimeNormalizationMode::kRepairOnly:
+    return "repair_only";
+  }
+  return "off";
+}
+
+const PointField *findPointField(const sensor_msgs::msg::PointCloud2 &msg, std::initializer_list<const char *> names)
+{
+  for (const auto &field : msg.fields)
+  {
+    for (const char *name : names)
+    {
+      if (field.name == name) return &field;
+    }
+  }
+  return nullptr;
+}
+
+const PointField *findPointField(const sensor_msgs::msg::PointCloud2 &msg, const std::string &name)
+{
+  if (name.empty()) return nullptr;
+  for (const auto &field : msg.fields)
+  {
+    if (field.name == name) return &field;
+  }
+  return nullptr;
+}
+
+template <typename T> T readPointField(const uint8_t *point_data, uint32_t offset)
+{
+  T value{};
+  std::memcpy(&value, point_data + offset, sizeof(T));
+  return value;
+}
+
+bool readNumericField(const uint8_t *point_data, const PointField &field, double &value)
+{
+  switch (field.datatype)
+  {
+  case PointField::INT8:
+    value = readPointField<int8_t>(point_data, field.offset);
+    return true;
+  case PointField::UINT8:
+    value = readPointField<uint8_t>(point_data, field.offset);
+    return true;
+  case PointField::INT16:
+    value = readPointField<int16_t>(point_data, field.offset);
+    return true;
+  case PointField::UINT16:
+    value = readPointField<uint16_t>(point_data, field.offset);
+    return true;
+  case PointField::INT32:
+    value = readPointField<int32_t>(point_data, field.offset);
+    return true;
+  case PointField::UINT32:
+    value = readPointField<uint32_t>(point_data, field.offset);
+    return true;
+  case PointField::FLOAT32:
+    value = readPointField<float>(point_data, field.offset);
+    return true;
+  case PointField::FLOAT64:
+    value = readPointField<double>(point_data, field.offset);
+    return true;
+  default:
+    return false;
+  }
+}
+
+bool readCoordinateField(const uint8_t *point_data, const PointField &field, double &value)
+{
+  if (field.datatype == PointField::FLOAT32)
+  {
+    value = readPointField<float>(point_data, field.offset);
+    return true;
+  }
+  if (field.datatype == PointField::FLOAT64)
+  {
+    value = readPointField<double>(point_data, field.offset);
+    return true;
+  }
+  return false;
+}
+} // namespace
+
+std::string PointTimeDecisionSummary::Summary() const
+{
+  std::ostringstream oss;
+  oss << "Point time decision: valid=" << valid
+      << " mode=" << (used_absolute ? "absolute" : "relative")
+      << " unit=" << fast_livo::data_contract::ToString(timestamp_unit)
+      << " monotonic=" << monotonic
+      << " sort_mode=" << toString(sort_mode)
+      << " sort_applied=" << sort_applied
+      << " normalization_mode=" << toString(normalization_mode)
+      << " normalization_applied=" << normalization_applied
+      << " repair_path=" << repair_path_triggered
+      << " accepted=" << accepted_point_count
+      << " invalid=" << invalid_point_count
+      << " out_of_order=" << out_of_order_count
+      << " raw_min=" << raw_min
+      << " raw_max=" << raw_max
+      << " observed_span_ms=" << observed_span_ms
+      << " effective_span_ms=" << effective_span_ms;
+  return oss.str();
+}
 
 #define RETURN0 0x00
 #define RETURN0AND1 0x10
-
+#define MRDVS 100
 Preprocess::Preprocess() : feature_enabled(0), lidar_type(AVIA), blind(0.01), point_filter_num(1)
 {
   inf_bound = 10;
   N_SCANS = 6;
   group_size = 8;
   disA = 0.01;
-  disA = 0.1; // B?
+  disB = 0.1;
+  blind_sqr = blind * blind;
   p2l_ratio = 225;
   limit_maxmid = 6.25;
   limit_midmin = 6.25;
@@ -34,6 +169,26 @@ Preprocess::Preprocess() : feature_enabled(0), lidar_type(AVIA), blind(0.01), po
   smallp_intersect = 172.5;
   smallp_ratio = 1.2;
   given_offset_time = false;
+  pointcloud2_x_field = "x";
+  pointcloud2_y_field = "y";
+  pointcloud2_z_field = "z";
+  pointcloud2_intensity_field = "intensity";
+  pointcloud2_timestamp_field = "timestamp";
+  pointcloud2_roi_field = "roi_index";
+  pointcloud2_row_field = "row_pos";
+  pointcloud2_col_field = "col_pos";
+  pointcloud2_timestamp_unit = fast_livo::data_contract::TimestampUnit::kUnknown;
+  pointcloud2_timestamp_scale_to_ms = 1e-3;
+  pointcloud2_timestamp_is_relative = false;
+  pointcloud2_sort_mode = PointTimeSortMode::kAuto;
+  pointcloud2_normalization_mode = PointTimeNormalizationMode::kOff;
+  pointcloud2_non_monotonic_warned = false;
+  pointcloud2_frame_duration_ms = 0.0;
+  pointcloud2_fixed_duration_logged = false;
+  point_time_non_monotonic_count = 0;
+  point_time_sort_applied_count = 0;
+  point_time_normalization_applied_count = 0;
+  point_time_invalid_count = 0;
 
   jump_up_limit = cos(jump_up_limit / 180 * M_PI);
   jump_down_limit = cos(jump_down_limit / 180 * M_PI);
@@ -48,7 +203,39 @@ void Preprocess::set(bool feat_en, int lid_type, double bld, int pfilt_num)
   feature_enabled = feat_en;
   lidar_type = lid_type;
   blind = bld;
-  point_filter_num = pfilt_num;
+  blind_sqr = blind * blind;
+  point_filter_num = pfilt_num > 0 ? pfilt_num : 1;
+}
+
+void Preprocess::configurePointCloud2Layout(const std::string &x_field,
+                                            const std::string &y_field,
+                                            const std::string &z_field,
+                                            const std::string &intensity_field,
+                                            const std::string &timestamp_field,
+                                            const std::string &roi_field,
+                                            const std::string &row_field,
+                                            const std::string &col_field,
+                                            const fast_livo::data_contract::TimestampUnit timestamp_unit,
+                                            double timestamp_scale_to_ms,
+                                            bool timestamp_is_relative,
+                                            PointTimeSortMode sort_mode,
+                                            PointTimeNormalizationMode normalization_mode,
+                                            double frame_duration_sec)
+{
+  pointcloud2_x_field = x_field;
+  pointcloud2_y_field = y_field;
+  pointcloud2_z_field = z_field;
+  pointcloud2_intensity_field = intensity_field;
+  pointcloud2_timestamp_field = timestamp_field;
+  pointcloud2_roi_field = roi_field;
+  pointcloud2_row_field = row_field;
+  pointcloud2_col_field = col_field;
+  pointcloud2_timestamp_unit = timestamp_unit;
+  pointcloud2_timestamp_scale_to_ms = timestamp_scale_to_ms > 0.0 ? timestamp_scale_to_ms : 1.0;
+  pointcloud2_timestamp_is_relative = timestamp_is_relative;
+  pointcloud2_sort_mode = sort_mode;
+  pointcloud2_normalization_mode = normalization_mode;
+  pointcloud2_frame_duration_ms = frame_duration_sec > 0.0 ? frame_duration_sec * 1000.0 : 0.0;
 }
 
 void Preprocess::process(const livox_ros_driver2::msg::CustomMsg::SharedPtr &msg, PointCloudXYZI::Ptr &pcl_out)
@@ -57,10 +244,15 @@ void Preprocess::process(const livox_ros_driver2::msg::CustomMsg::SharedPtr &msg
   *pcl_out = pl_surf;
 }
 
-void Preprocess::process(const sensor_msgs::msg::PointCloud2::ConstSharedPtr &msg, PointCloudXYZI::Ptr &pcl_out)
+void Preprocess::process(const sensor_msgs::msg::PointCloud2::ConstSharedPtr &msg,
+                         PointCloudXYZI::Ptr &pcl_out,
+                         const fast_livo::sensor_bridge::PointTimeAssessment *point_time_assessment)
 {
   switch (lidar_type)
   {
+  case MRDVS:              // 新增分支
+    mrdvs_handler(msg, point_time_assessment);
+    break;
   case OUST64:
     oust64_handler(msg);
     break;
@@ -1123,4 +1315,348 @@ bool Preprocess::edge_jump_judge(const PointCloudXYZI &pl, vector<orgtype> &type
   if (d1 > edgea * d2 || (d1 - d2) > edgeb) { return false; }
 
   return true;
+}
+void Preprocess::mrdvs_handler(const sensor_msgs::msg::PointCloud2::ConstSharedPtr &msg,
+                               const fast_livo::sensor_bridge::PointTimeAssessment *point_time_assessment)
+{
+  pl_surf.clear();
+  pl_corn.clear();
+  pl_full.clear();
+  last_point_time_summary = PointTimeDecisionSummary{};
+  last_point_time_summary.assessed = true;
+  last_point_time_summary.used_absolute = !pointcloud2_timestamp_is_relative;
+  last_point_time_summary.sort_mode = pointcloud2_sort_mode;
+  last_point_time_summary.normalization_mode = pointcloud2_normalization_mode;
+  last_point_time_summary.timestamp_unit = pointcloud2_timestamp_unit;
+
+  int plsize = msg->width * msg->height;
+  if (plsize == 0) return;
+  pl_surf.reserve(plsize);
+
+  if (msg->is_bigendian)
+  {
+    last_point_time_summary.valid = false;
+    last_point_time_summary.has_invalid = true;
+    ++point_time_invalid_count;
+    RCLCPP_ERROR(rclcpp::get_logger("Preprocess"), "MRDVS PointCloud2 big-endian data is not supported.");
+    return;
+  }
+
+  const PointField *x_field = findPointField(*msg, pointcloud2_x_field);
+  const PointField *y_field = findPointField(*msg, pointcloud2_y_field);
+  const PointField *z_field = findPointField(*msg, pointcloud2_z_field);
+  const PointField *intensity_field = findPointField(*msg, pointcloud2_intensity_field);
+  const PointField *time_field = findPointField(*msg, pointcloud2_timestamp_field);
+  const PointField *roi_field = findPointField(*msg, pointcloud2_roi_field);
+  const PointField *row_field = findPointField(*msg, pointcloud2_row_field);
+  const PointField *col_field = findPointField(*msg, pointcloud2_col_field);
+
+  if (x_field == nullptr || y_field == nullptr || z_field == nullptr)
+  {
+    last_point_time_summary.valid = false;
+    last_point_time_summary.has_invalid = true;
+    ++point_time_invalid_count;
+    RCLCPP_ERROR(rclcpp::get_logger("Preprocess"),
+                 "MRDVS PointCloud2 is missing configured x/y/z fields (%s, %s, %s).",
+                 pointcloud2_x_field.c_str(),
+                 pointcloud2_y_field.c_str(),
+                 pointcloud2_z_field.c_str());
+    return;
+  }
+  if (time_field == nullptr)
+  {
+    last_point_time_summary.valid = false;
+    last_point_time_summary.has_invalid = true;
+    ++point_time_invalid_count;
+    RCLCPP_ERROR(rclcpp::get_logger("Preprocess"),
+                 "MRDVS PointCloud2 is missing configured timestamp field (%s).",
+                 pointcloud2_timestamp_field.c_str());
+    return;
+  }
+  if (msg->point_step == 0 || msg->data.size() < static_cast<size_t>(plsize) * msg->point_step)
+  {
+    last_point_time_summary.valid = false;
+    last_point_time_summary.has_invalid = true;
+    ++point_time_invalid_count;
+    RCLCPP_ERROR(rclcpp::get_logger("Preprocess"), "MRDVS PointCloud2 has invalid point_step or truncated data.");
+    return;
+  }
+
+  fast_livo::sensor_bridge::PointTimeAssessment local_point_time_assessment;
+  if (point_time_assessment == nullptr)
+  {
+    fast_livo::sensor_bridge::PointCloud2ContractConfig contract_config;
+    contract_config.x_field = pointcloud2_x_field;
+    contract_config.y_field = pointcloud2_y_field;
+    contract_config.z_field = pointcloud2_z_field;
+    contract_config.intensity_field = pointcloud2_intensity_field;
+    contract_config.timestamp_field = pointcloud2_timestamp_field;
+    contract_config.roi_field = pointcloud2_roi_field;
+    contract_config.row_field = pointcloud2_row_field;
+    contract_config.col_field = pointcloud2_col_field;
+    contract_config.timestamp_scale_to_ms = pointcloud2_timestamp_scale_to_ms;
+    contract_config.timestamp_is_relative = pointcloud2_timestamp_is_relative;
+    contract_config.point_filter_num = static_cast<std::size_t>(point_filter_num > 0 ? point_filter_num : 1);
+    contract_config.blind_range_squared = blind_sqr;
+    local_point_time_assessment = fast_livo::sensor_bridge::AssessPointCloud2PointTimes(*msg,
+                                                                                         contract_config,
+                                                                                         pointcloud2_timestamp_unit);
+    point_time_assessment = &local_point_time_assessment;
+  }
+
+  last_point_time_summary.valid = point_time_assessment->valid;
+  last_point_time_summary.monotonic = point_time_assessment->monotonic;
+  last_point_time_summary.has_invalid = point_time_assessment->has_invalid;
+  last_point_time_summary.accepted_point_count = point_time_assessment->accepted_point_count;
+  last_point_time_summary.invalid_point_count = point_time_assessment->invalid_point_count;
+  last_point_time_summary.out_of_order_count = point_time_assessment->out_of_order_count;
+  last_point_time_summary.raw_min = point_time_assessment->raw_min;
+  last_point_time_summary.raw_max = point_time_assessment->raw_max;
+  last_point_time_summary.observed_span_ms = point_time_assessment->observed_span_ms;
+  last_point_time_summary.timestamp_unit = point_time_assessment->timestamp_unit;
+
+  bool invalid_frame_counted = false;
+  if (!point_time_assessment->layout_valid || point_time_assessment->has_invalid)
+  {
+    ++point_time_invalid_count;
+    invalid_frame_counted = true;
+  }
+  if (!point_time_assessment->monotonic)
+  {
+    ++point_time_non_monotonic_count;
+  }
+
+  bool missing_intensity_warned = false;
+  bool invalid_layout_logged = false;
+  struct MrdvsPointRecord
+  {
+    PointType point;
+    double point_time = 0.0;
+    std::uint8_t roi = 0;
+    std::uint16_t row = 0;
+    std::uint16_t col = 0;
+    std::size_t original_index = 0;
+  };
+  std::vector<MrdvsPointRecord> records;
+  records.reserve(plsize);
+
+  for (int i = 0; i < plsize; ++i)
+  {
+    const uint8_t *point_data = msg->data.data() + static_cast<size_t>(i) * msg->point_step;
+    double x = 0.0;
+    double y = 0.0;
+    double z = 0.0;
+    double point_time = 0.0;
+    double roi_value = 0.0;
+    double row_value = 0.0;
+    double col_value = 0.0;
+
+    if (!readCoordinateField(point_data, *x_field, x) ||
+        !readCoordinateField(point_data, *y_field, y) ||
+        !readCoordinateField(point_data, *z_field, z) ||
+        !readNumericField(point_data, *time_field, point_time))
+    {
+      if (!invalid_layout_logged)
+      {
+        invalid_layout_logged = true;
+        last_point_time_summary.valid = false;
+        last_point_time_summary.has_invalid = true;
+        if (!invalid_frame_counted)
+        {
+          ++point_time_invalid_count;
+          invalid_frame_counted = true;
+        }
+        RCLCPP_ERROR(rclcpp::get_logger("Preprocess"),
+                     "MRDVS PointCloud2 field datatype is not supported for x/y/z or timestamp.");
+      }
+      return;
+    }
+
+    // 应用 FAST-LIVO2 的降采样点数过滤
+    if (i % point_filter_num != 0) continue;
+
+    // 过滤无效点
+    if (std::isnan(x) || std::isnan(y) || std::isnan(z)) continue;
+
+    // 过滤盲区内的点
+    double range = x * x + y * y + z * z;
+    if (range < blind_sqr) continue;
+    if (!std::isfinite(point_time))
+    {
+      continue;
+    }
+
+    PointType added_pt;
+    added_pt.normal_x = 0;
+    added_pt.normal_y = 0;
+    added_pt.normal_z = 0;
+    added_pt.x = x;
+    added_pt.y = y;
+    added_pt.z = z;
+
+    double intensity = 0.0;
+    if (intensity_field != nullptr)
+    {
+      if (!readNumericField(point_data, *intensity_field, intensity))
+      {
+        if (!missing_intensity_warned)
+        {
+          missing_intensity_warned = true;
+          RCLCPP_WARN(rclcpp::get_logger("Preprocess"),
+                      "MRDVS intensity field datatype is not supported for configured field %s. Falling back to 0.",
+                      pointcloud2_intensity_field.c_str());
+        }
+      }
+    }
+    else if (!missing_intensity_warned && !pointcloud2_intensity_field.empty())
+    {
+      missing_intensity_warned = true;
+      RCLCPP_WARN(rclcpp::get_logger("Preprocess"),
+                  "MRDVS PointCloud2 has no configured intensity field (%s). Falling back to 0.",
+                  pointcloud2_intensity_field.c_str());
+    }
+    added_pt.intensity = static_cast<float>(intensity);
+
+    MrdvsPointRecord record;
+    record.point = added_pt;
+    record.point_time = point_time;
+    record.original_index = static_cast<std::size_t>(i);
+    if (roi_field != nullptr &&
+        readNumericField(point_data, *roi_field, roi_value) &&
+        std::isfinite(roi_value) &&
+        roi_value >= 0.0)
+    {
+      record.roi = static_cast<std::uint8_t>(std::min<double>(roi_value, std::numeric_limits<std::uint8_t>::max()));
+    }
+    if (row_field != nullptr &&
+        readNumericField(point_data, *row_field, row_value) &&
+        std::isfinite(row_value) &&
+        row_value >= 0.0)
+    {
+      record.row = static_cast<std::uint16_t>(std::min<double>(row_value, std::numeric_limits<std::uint16_t>::max()));
+    }
+    if (col_field != nullptr &&
+        readNumericField(point_data, *col_field, col_value) &&
+        std::isfinite(col_value) &&
+        col_value >= 0.0)
+    {
+      record.col = static_cast<std::uint16_t>(std::min<double>(col_value, std::numeric_limits<std::uint16_t>::max()));
+    }
+    records.push_back(record);
+  }
+
+  if (records.empty())
+  {
+    last_point_time_summary.effective_span_ms = 0.0;
+    return;
+  }
+
+  // FAST-LIVO2 后端要求 curvature 存储“帧内相对时间偏移”（单位：毫秒 ms）。
+  // 对 S10 这类帧内点时间可能乱序的 PointCloud2，不能拿“收到的第一个点”做基准，
+  // 否则排序后会出现负时间，去畸变会沿错误时间轴积分。
+  pl_surf.clear();
+  pl_surf.reserve(records.size());
+  const double time_base = pointcloud2_timestamp_is_relative ? 0.0 : point_time_assessment->raw_min;
+  for (auto &record : records)
+  {
+    const double point_time_offset =
+        pointcloud2_timestamp_is_relative ? record.point_time : (record.point_time - time_base);
+    record.point.curvature = point_time_offset * pointcloud2_timestamp_scale_to_ms;
+  }
+
+  bool need_sort = pointcloud2_sort_mode == PointTimeSortMode::kAlways;
+  const bool repair_path_triggered =
+      !point_time_assessment->monotonic || point_time_assessment->has_invalid;
+  last_point_time_summary.repair_path_triggered = repair_path_triggered;
+  if (!need_sort &&
+      pointcloud2_sort_mode == PointTimeSortMode::kAuto &&
+      records.size() > 1 &&
+      !point_time_assessment->monotonic)
+  {
+    need_sort = true;
+    if (!pointcloud2_non_monotonic_warned)
+    {
+      pointcloud2_non_monotonic_warned = true;
+      RCLCPP_WARN(rclcpp::get_logger("Preprocess"),
+                  "MRDVS point timestamps are not monotonic inside a frame. Enabling per-frame sort automatically.");
+    }
+  }
+
+  if (need_sort)
+  {
+    last_point_time_summary.sort_applied = true;
+    ++point_time_sort_applied_count;
+    // 对 S10 这类 ROI 分块曝光设备，时间相同或接近时，用 ROI 和行列索引作为稳定次序键，
+    // 避免只按时间排序时把同一曝光块内部顺序打散。
+    std::stable_sort(records.begin(), records.end(), [](const MrdvsPointRecord &a, const MrdvsPointRecord &b) {
+      if (a.point.curvature != b.point.curvature) return a.point.curvature < b.point.curvature;
+      if (a.roi != b.roi) return a.roi < b.roi;
+      if (a.row != b.row) return a.row < b.row;
+      if (a.col != b.col) return a.col < b.col;
+      return a.original_index < b.original_index;
+    });
+  }
+
+  for (const auto &record : records)
+  {
+    pl_surf.points.push_back(record.point);
+  }
+
+  bool apply_normalization = false;
+  if (pointcloud2_frame_duration_ms > 0.0 && pl_surf.points.size() > 1)
+  {
+    switch (pointcloud2_normalization_mode)
+    {
+    case PointTimeNormalizationMode::kOff:
+      apply_normalization = false;
+      break;
+    case PointTimeNormalizationMode::kAlways:
+      apply_normalization = true;
+      break;
+    case PointTimeNormalizationMode::kRepairOnly:
+      apply_normalization = repair_path_triggered;
+      break;
+    }
+  }
+
+  if (apply_normalization)
+  {
+    last_point_time_summary.normalization_applied = true;
+    ++point_time_normalization_applied_count;
+    const double min_curvature = pl_surf.points.front().curvature;
+    const double max_curvature = pl_surf.points.back().curvature;
+    const double observed_span_ms = max_curvature - min_curvature;
+    const double target_span_ms = pointcloud2_frame_duration_ms;
+
+    if (!pointcloud2_fixed_duration_logged)
+    {
+      pointcloud2_fixed_duration_logged = true;
+      RCLCPP_INFO(rclcpp::get_logger("Preprocess"),
+                  "MRDVS point timestamps will be normalized to a fixed frame duration: observed_span_ms=%.6f, target_span_ms=%.6f.",
+                  observed_span_ms,
+                  target_span_ms);
+    }
+
+    if (observed_span_ms > 1e-6)
+    {
+      for (auto &point : pl_surf.points)
+      {
+        point.curvature = static_cast<float>(((point.curvature - min_curvature) / observed_span_ms) * target_span_ms);
+      }
+    }
+    else
+    {
+      const std::size_t point_count = pl_surf.points.size();
+      for (std::size_t i = 0; i < point_count; ++i)
+      {
+        const double ratio = point_count > 1 ? static_cast<double>(i) / static_cast<double>(point_count - 1) : 0.0;
+        pl_surf.points[i].curvature = static_cast<float>(ratio * target_span_ms);
+      }
+    }
+    last_point_time_summary.effective_span_ms = target_span_ms;
+  }
+  else
+  {
+    last_point_time_summary.effective_span_ms = point_time_assessment->observed_span_ms;
+  }
 }

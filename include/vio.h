@@ -117,6 +117,11 @@ public:
   // double ave_ekf_time = 0;
 
   int frame_count = 0;
+  bool log_timing_table = false;
+  int timing_log_interval = 50;
+  bool log_feature_stats = false;
+  int feature_stats_log_interval = 20;
+  bool log_feature_stats_this_frame = false;
   bool plot_flag;
 
   Eigen::Matrix<double, DIM_STATE, DIM_STATE> G, H_T_H;

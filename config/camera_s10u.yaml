@@ -1,0 +1,18 @@
+/**:
+  ros__parameters:
+    # vikit 使用的相机模型。当前按针孔模型处理。
+    # S10 当前这份 2D 标定给出的畸变模型虽然标注为 RADTAN_5，
+    # 但设备导出的 5 个 RGB 畸变系数全为 0，因此这里按“零畸变针孔”配置。
+    cam_model: Pinhole
+    cam_width: 1280                                         # S10 驱动输出的原始 RGB 宽度。
+    cam_height: 1080                                        # S10 驱动输出的原始 RGB 高度。
+    scale: 0.5                                              # VIO 内部使用的图像缩放。越小越快，但视觉约束也会变弱。
+    cam_fx: 411.468627930
+    cam_fy: 411.539794922
+    cam_cx: 643.397338867
+    cam_cy: 506.187194824
+    cam_d0: 0.0                                             # 设备给出的 RGB RADTAN_5 畸变系数。
+    cam_d1: 0.0
+    cam_d2: 0.0
+    cam_d3: 0.0
+    cam_d4: 0.0

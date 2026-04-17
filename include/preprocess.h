@@ -14,6 +14,7 @@ which is included as part of this source code package.
 #define PREPROCESS_H_
 
 #include "common_lib.h"
+#include "fast_livo/sensor_bridge/ros_input_adapter.h"
 #include <livox_ros_driver2/msg/custom_msg.hpp>
 #include <pcl_conversions/pcl_conversions.h>
 
@@ -147,6 +148,43 @@ POINT_CLOUD_REGISTER_POINT_STRUCT(robosense_ros::Point,
                                   (float, x, x)(float, y, y)(float, z, z)(float, intensity, intensity)(double, timestamp, timestamp)(std::uint16_t, ring, ring))
 /*****************/
 
+enum class PointTimeSortMode : std::uint8_t
+{
+  kAuto = 0,
+  kAlways
+};
+
+enum class PointTimeNormalizationMode : std::uint8_t
+{
+  kOff = 0,
+  kAlways,
+  kRepairOnly
+};
+
+struct PointTimeDecisionSummary
+{
+  bool assessed = false;
+  bool valid = false;
+  bool used_absolute = false;
+  bool monotonic = true;
+  bool has_invalid = false;
+  bool sort_applied = false;
+  bool normalization_applied = false;
+  bool repair_path_triggered = false;
+  std::size_t accepted_point_count = 0;
+  std::size_t invalid_point_count = 0;
+  std::size_t out_of_order_count = 0;
+  double raw_min = 0.0;
+  double raw_max = 0.0;
+  double observed_span_ms = 0.0;
+  double effective_span_ms = 0.0;
+  fast_livo::data_contract::TimestampUnit timestamp_unit = fast_livo::data_contract::TimestampUnit::kUnknown;
+  PointTimeSortMode sort_mode = PointTimeSortMode::kAuto;
+  PointTimeNormalizationMode normalization_mode = PointTimeNormalizationMode::kOff;
+
+  std::string Summary() const;
+};
+
 class Preprocess
 {
 public:
@@ -156,8 +194,24 @@ public:
   ~Preprocess();
 
   void process(const livox_ros_driver2::msg::CustomMsg::SharedPtr &msg, PointCloudXYZI::Ptr &pcl_out);
-  void process(const sensor_msgs::msg::PointCloud2::ConstSharedPtr &msg, PointCloudXYZI::Ptr &pcl_out);
+  void process(const sensor_msgs::msg::PointCloud2::ConstSharedPtr &msg,
+               PointCloudXYZI::Ptr &pcl_out,
+               const fast_livo::sensor_bridge::PointTimeAssessment *point_time_assessment = nullptr);
   void set(bool feat_en, int lid_type, double bld, int pfilt_num);
+  void configurePointCloud2Layout(const std::string &x_field,
+                                  const std::string &y_field,
+                                  const std::string &z_field,
+                                  const std::string &intensity_field,
+                                  const std::string &timestamp_field,
+                                  const std::string &roi_field,
+                                  const std::string &row_field,
+                                  const std::string &col_field,
+                                  fast_livo::data_contract::TimestampUnit timestamp_unit,
+                                  double timestamp_scale_to_ms,
+                                  bool timestamp_is_relative,
+                                  PointTimeSortMode sort_mode,
+                                  PointTimeNormalizationMode normalization_mode,
+                                  double frame_duration_sec);
 
   // sensor_msgs::msg::PointCloud2::ConstSharedPtr pointcloud;
   PointCloudXYZI pl_full, pl_corn, pl_surf;
@@ -167,6 +221,27 @@ public:
   
   double blind, blind_sqr;
   bool feature_enabled, given_offset_time;
+  std::string pointcloud2_x_field;
+  std::string pointcloud2_y_field;
+  std::string pointcloud2_z_field;
+  std::string pointcloud2_intensity_field;
+  std::string pointcloud2_timestamp_field;
+  std::string pointcloud2_roi_field;
+  std::string pointcloud2_row_field;
+  std::string pointcloud2_col_field;
+  fast_livo::data_contract::TimestampUnit pointcloud2_timestamp_unit;
+  double pointcloud2_timestamp_scale_to_ms;
+  bool pointcloud2_timestamp_is_relative;
+  PointTimeSortMode pointcloud2_sort_mode;
+  PointTimeNormalizationMode pointcloud2_normalization_mode;
+  bool pointcloud2_non_monotonic_warned;
+  double pointcloud2_frame_duration_ms;
+  bool pointcloud2_fixed_duration_logged;
+  PointTimeDecisionSummary last_point_time_summary;
+  std::size_t point_time_non_monotonic_count;
+  std::size_t point_time_sort_applied_count;
+  std::size_t point_time_normalization_applied_count;
+  std::size_t point_time_invalid_count;
   std::shared_ptr<rclcpp::Publisher<sensor_msgs::msg::PointCloud2>> pub_full;
   std::shared_ptr<rclcpp::Publisher<sensor_msgs::msg::PointCloud2>> pub_surf;
   std::shared_ptr<rclcpp::Publisher<sensor_msgs::msg::PointCloud2>> pub_corn;
@@ -181,6 +256,8 @@ private:
   void l515_handler(const sensor_msgs::msg::PointCloud2::ConstSharedPtr &msg);
   void give_feature(PointCloudXYZI &pl, vector<orgtype> &types);
   void pub_func(PointCloudXYZI &pl, const rclcpp::Time &ct);
+  void mrdvs_handler(const sensor_msgs::msg::PointCloud2::ConstSharedPtr &msg,
+                     const fast_livo::sensor_bridge::PointTimeAssessment *point_time_assessment);
   int plane_judge(const PointCloudXYZI &pl, vector<orgtype> &types, uint i, uint &i_nex, Eigen::Vector3d &curr_direct);
   bool small_plane(const PointCloudXYZI &pl, vector<orgtype> &types, uint i_cur, uint &i_nex, Eigen::Vector3d &curr_direct);
   bool edge_jump_judge(const PointCloudXYZI &pl, vector<orgtype> &types, uint i, Surround nor_dir);

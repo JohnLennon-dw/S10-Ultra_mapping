@@ -44,10 +44,17 @@ typedef struct VoxelMapConfig
   double dept_err_;
   double sigma_num_;
   bool is_pub_plane_map_;
+  bool log_feature_stats_;
+  int feature_stats_log_interval_;
+  int min_effective_features_;
+  double max_average_residual_;
+  int occlusion_guard_min_bad_frames_;
+  int occlusion_guard_freeze_frames_;
 
   // config of local map sliding
   double sliding_thresh;
   bool map_sliding_en;
+  bool log_map_sliding_;
   int half_map_size;
 } VoxelMapConfig;
 
@@ -192,6 +199,12 @@ public:
   int current_frame_id_ = 0;
   rclcpp::Publisher<visualization_msgs::msg::MarkerArray>::SharedPtr voxel_map_pub_;
   std::unordered_map<VOXEL_LOCATION, VoxelOctoTree *> voxel_map_;
+  bool last_measurement_reliable_ = true;
+  bool last_measurement_frozen_ = false;
+  int last_effective_feature_num_ = 0;
+  double last_average_residual_ = 0.0;
+  int consecutive_bad_measurements_ = 0;
+  int freeze_remaining_frames_ = 0;
 
   PointCloudXYZI::Ptr feats_undistort_;
   PointCloudXYZI::Ptr feats_down_body_;

@@ -1,195 +1,487 @@
-# FAST-LIVO2 ROS2 HUMBLE
+# FAST-LIVO2 ROS2 Humble for MRDVS S10 Ultra
 
-## FAST-LIVO2: Fast, Direct LiDAR-Inertial-Visual Odometry
+This repository is a ROS2 Humble port of FAST-LIVO2, with an additional integration path for the MRDVS S10 Ultra RGB + ToF + IMU sensor.
 
-Thanks to hku mars lab chunran zheng for the open source excellent work
+The current target is practical bring-up on real hardware:
 
-### 📢 News
+- stable one-command startup
+- visible map output in RViz2
+- S10 PointCloud2 field auto-detection and configurable parsing
+- optional VIO path with RGB enabled
 
-- 🔓 **2025-01-23**: Code released!  
-- 🎉 **2024-10-01**: Accepted by **T-RO '24**!  
-- 🚀 **2024-07-02**: Conditionally accepted.
+## 1. Current status
 
-### 📬 Contact
+On the current S10 Ultra hardware, the following path is verified:
 
-For further inquiries or assistance, please contact [zhengcr@connect.hku.hk](mailto:zhengcr@connect.hku.hk).
+- `lx_camera_ros` publishes RGB, PointCloud2, IMU, and `mrdvs_tof -> mrdvs_rgb` TF
+- `fast_livo` starts from a single launch file
+- LIO runs continuously and publishes `/cloud_registered`
+- VIO can initialize and run when `common.img_en: 1`
 
-## 1. Introduction
+Known runtime caveats:
 
-FAST-LIVO2 is an efficient and accurate LiDAR-inertial-visual fusion localization and mapping system, demonstrating significant potential for real-time 3D reconstruction and onboard robotic localization in severely degraded environments.
+- `lx_camera_ros` may abort on `Ctrl-C`; this is a driver shutdown issue
+- if TF is unavailable at startup, `fast_livo` falls back to YAML `Rcl/Pcl`
+- drift is still under tuning; use the parameter section below instead of assuming the current config is final
 
-**Developer**: [Chunran Zheng 郑纯然](https://github.com/xuankuzcr)
+## 2. Camera model note
 
-<div align="center">
-    <img src="pics/Framework.png" width = 100% >
-</div>
+### 2.1 Was fisheye considered?
 
-### 1.1 Related video
+Partially, but not as a dedicated fisheye model in the active S10 config.
 
-Our accompanying video is now available on [**Bilibili**](https://www.bilibili.com/video/BV1Ezxge7EEi) and [**YouTube**](https://youtu.be/6dF2DzgbtlY).
+The current S10 configuration file is [`config/camera_s10u.yaml`](config/camera_s10u.yaml), and it uses:
 
-### 1.2 Related paper
+- `cam_model: Pinhole`
+- vendor RGB intrinsics
+- radial-tangential distortion coefficients from the S10 device
 
-[FAST-LIVO2: Fast, Direct LiDAR-Inertial-Visual Odometry](https://arxiv.org/pdf/2408.14035)  
+This matches the calibration format currently exposed by the device interface: the RGB camera is being treated as a distorted pinhole camera, not as an `EquidistantCamera` or `Ocam` model.
 
-[FAST-LIVO2 on Resource-Constrained Platforms](https://arxiv.org/pdf/2501.13876)  
+That is deliberate for now, because the vendor-provided RGB calibration currently behaves like a standard pinhole + distortion calibration in this pipeline, and this is the path that has been tested with the current FAST-LIVO2 VIO flow.
 
-[FAST-LIVO: Fast and Tightly-coupled Sparse-Direct LiDAR-Inertial-Visual Odometry](https://arxiv.org/pdf/2203.00893)
+### 2.2 Important fix already applied
 
-[FAST-Calib: LiDAR-Camera Extrinsic Calibration in One Second](https://www.arxiv.org/pdf/2507.17210)
+The `vikit` ROS camera loader previously ignored `cam_d4` on the `Pinhole` path, so only 4 distortion coefficients were actually used even though the S10 config provided 5.
 
-### 1.3 Our hard-synchronized equipment
+This repository now uses all 5 `cam_d0` .. `cam_d4` coefficients for `Pinhole`.
 
-We open-source our handheld device, including CAD files, synchronization scheme, STM32 source code, wiring instructions, and sensor ROS driver. Access these resources at this repository: [**LIV_handhold**](https://github.com/xuankuzcr/LIV_handhold).
+That matters because an incomplete distortion model can introduce reprojection bias, especially toward the image edge, which can directly show up as VIO drift.
 
-### 1.4 Our associate dataset: FAST-LIVO2-Dataset
-Our associate dataset [**FAST-LIVO2-Dataset**](https://connecthkuhk-my.sharepoint.com/:f:/g/personal/zhengcr_connect_hku_hk/ErdFNQtjMxZOorYKDTtK4ugBkogXfq1OfDm90GECouuIQA?e=KngY9Z) used for evaluation is also available online.
+### 2.3 If the RGB camera is truly fisheye
 
-### 1.5 Our LiDAR-camera calibration method
-The [**FAST-Calib**](https://github.com/hku-mars/FAST-Calib) toolkit is recommended. Its output extrinsic parameters can be directly filled into the YAML file. 
+The underlying `vikit` loader supports multiple camera models:
 
-### MARS-LVIG dataset
-[**MARS-LVIG dataset**](https://mars.hku.hk/dataset.html)：A multi-sensor aerial robots SLAM dataset for LiDAR-visual-inertial-GNSS fusion
+- `Pinhole`
+- `EquidistantCamera`
+- `Ocam`
+- `PolynomialCamera`
+- `ATAN`
 
-## 2. Prerequisited
+However, do not switch the S10 camera to `EquidistantCamera` just because the image looks wide-angle.
 
-### 2.1 Ubuntu and ROS
+Only switch if:
 
-Ubuntu 22.04.  [ROS Installation](http://wiki.ros.org/ROS/Installation).
+- you have a calibration solved in that model
+- the distortion parameters are in the matching format (`k1..k4` for `EquidistantCamera`)
+- you re-validate VIO after the change
 
-### 2.2 PCL && Eigen && OpenCV
+The current practical recommendation is:
 
-PCL>=1.8, Follow [PCL Installation](https://pointclouds.org/). 
+- keep `Pinhole` for now
+- use the full 5-parameter distortion
+- tune time sync and extrinsics first
+- only revisit the camera model if drift remains high after those are stable
 
-Eigen>=3.3.4, Follow [Eigen Installation](https://eigen.tuxfamily.org/index.php?title=Main_Page).
+## 3. Workspace requirements
 
-OpenCV>=4.2, Follow [Opencv Installation](http://opencv.org/).
+Validated environment:
 
-### 2.3 Sophus
+- Ubuntu 22.04
+- ROS2 Humble
+- OpenCV 4.x
+- PCL 1.8+
+- Eigen 3.3+
+- Sophus (`ros-$ROS_DISTRO-sophus` is acceptable)
 
-#### Binary installation
-```bash
-sudo apt install ros-$ROS_DISTRO-sophus
-```
+Required workspace packages:
 
-#### Building from source
-Sophus Installation for the non-templated/double-only version.
+- `fast_livo`
+- `vikit_common`
+- `vikit_ros`
+- `lx_camera_ros`
 
-```bash
-git clone https://github.com/strasdat/Sophus.git
-cd Sophus
-git checkout a621ff
-mkdir build && cd build && cmake ..
-make
-sudo make install
-```
+This workspace also keeps `livox_ros_driver2` support because FAST-LIVO2 still builds code paths for Livox message types.
 
-if build fails due to `so2.cpp:32:26: error: lvalue required as left operand of assignment`, modify the code as follows:
+## 4. Build
 
-**so2.cpp**
-```diff
-namespace Sophus
-{
-
-SO2::SO2()
-{
--  unit_complex_.real() = 1.;
--  unit_complex_.imag() = 0.;
-+  unit_complex_.real(1.);
-+  unit_complex_.imag(0.);
-}
-```
-
-### 2.4 Vikit
-
-Vikit contains camera models, some math and interpolation functions that we need. Vikit is a catkin project, therefore, download it into your catkin workspace source folder.
-
-For well-known reasons, ROS2 does not have a direct global parameter server and a simple method to obtain the corresponding parameters. For details, please refer to https://discourse.ros.org/t/ros2-global-parameter-server-status/10114/11. I use a special way to get camera parameters in Vikit. While the method I've provided so far is quite simple and not perfect, it meets my needs. More contributions to improve `rpg_vikit` are hoped.
+From the workspace root:
 
 ```bash
-# Different from the one used in fast-livo1
-cd fast_ws/src
-git clone https://github.com/Robotic-Developer-Road/rpg_vikit.git 
-```
-
-Thanks to the following repositories for the code reference:
-
-- [uzh-rpg/rpg_vikit](https://github.com/uzh-rpg/rpg_vikit)
-- [xuankuzcr/rpg_vikit](https://github.com/xuankuzcr/rpg_vikit)
-- [uavfly/vikit](https://github.com/uavfly/vikit)
-
-### 2.5 **livox_ros_driver2**
-
-Follow [livox_ros_driver2 Installation](https://github.com/Livox-SDK/livox_ros_driver2).
-
-why not use `livox_ros_driver`? Because it is not compatible with ROS2 directly. actually i am not think there s any difference between [livox ros driver](https://github.com/Livox-SDK/livox_ros_driver.git) and [livox ros driver2](https://github.com/Livox-SDK/livox_ros_driver2.git) 's `CustomMsg`, the latter 's ros2 version is sufficient.
-
-## 3. Build
-
-Clone the repository and colcon build:
-
-```
-cd ~/fast_ws/src
-git clone https://github.com/Robotic-Developer-Road/FAST-LIVO2.git
-cd ../
-colcon build --symlink-install --continue-on-error
+cd ~/fast_ws
+colcon build --symlink-install --packages-select vikit_common vikit_ros fast_livo
 source ~/fast_ws/install/setup.bash
 ```
 
-## 4. Run our examples
-
-Download our collected rosbag files via OneDrive ([**FAST-LIVO2-Dataset**](https://connecthkuhk-my.sharepoint.com/:f:/g/personal/zhengcr_connect_hku_hk/ErdFNQtjMxZOorYKDTtK4ugBkogXfq1OfDm90GECouuIQA?e=KngY9Z)). 
-
-### convert rosbag
-
-convert ROS1 rosbag to ROS2 rosbag
-```bash
-pip install rosbags
-rosbags-convert --src Retail_Street.bag --dst Retail_Street
-```
-- [gitlab rosbags](https://gitlab.com/ternaris/rosbags)
-- [pypi rosbags](https://pypi.org/project/rosbags/)
-
-### change the msg type on rosbag
-
-Such as dataset `Retail_Street.db3`, because we use `livox_ros2_driver2`'s `CustomMsg`, we need to change the msg type in the rosbag file. 
-1. use `rosbags-convert` to convert rosbag from ROS1 to ROS2.
-2. change the msg type of msg type in **metadata.yaml** as follows:
-
-**metadata.yaml**
-```diff
-rosbag2_bagfile_information:
-  compression_format: ''
-  compression_mode: ''
-  custom_data: {}
-  duration:
-    nanoseconds: 135470252209
-  files:
-  - duration:
-      nanoseconds: 135470252209
-    message_count: 30157
-    path: Retail_Street.db3
-    ..............
-    topic_metadata:
-      name: /livox/lidar
-      offered_qos_profiles: ''
-      serialization_format: cdr
--     type: livox_ros_driver/msg/CustomMsg
-+     type: livox_ros_driver2/msg/CustomMsg
-      type_description_hash: RIHS01_94041b4794f52c1d81def2989107fc898a62dacb7a39d5dbe80d4b55e538bf6d
-    ...............
-.....
-```
-
-### Run the demo
-
-Do not forget to `source` your ROS2 workspace before running the following command.
+If you changed only FAST-LIVO2 config or launch files, rebuilding just `fast_livo` is usually enough:
 
 ```bash
-ros2 launch fast_livo mapping_aviz.launch.py use_rviz:=True
-ros2 bag play -p Retail_Street  # space bar controls play/pause
+cd ~/fast_ws
+colcon build --packages-select fast_livo
+source ~/fast_ws/install/setup.bash
 ```
 
-## 5. License
+## 5. Reproducible S10 Ultra bring-up
 
-The source code of this package is released under the [**GPLv2**](http://www.gnu.org/licenses/) license. For commercial use, please contact me at <zhengcr@connect.hku.hk> and Prof. Fu Zhang at <fuzhang@hku.hk> to discuss an alternative license.
+### 5.1 Hardware assumptions
+
+This flow assumes:
+
+- the S10 Ultra is reachable at `192.168.100.82`
+- the host NIC is on the same subnet (for example `192.168.100.99`)
+- `lx_camera_ros` can open the device directly by IP
+
+If the sensor IP changes, override it at launch time with `camera_ip:=...`.
+
+### 5.2 One-command launch
+
+Use the integrated bring-up entrypoint:
+
+```bash
+source ~/fast_ws/install/setup.bash
+ros2 launch fast_livo s10u_bringup.launch.py
+```
+
+This launch file does the following:
+
+- starts `lx_camera_ros`
+- enables RGB, ToF point cloud, and IMU
+- waits 6 seconds for device startup and data stream stabilization
+- starts `fastlivo_mapping`
+- starts RViz2 with the S10-ready config
+
+Main launch file:
+
+- [`launch/s10u_bringup.launch.py`](launch/s10u_bringup.launch.py)
+
+### 5.3 What you should see
+
+In the terminal:
+
+- `Loaded LiDAR-to-camera extrinsic from tf2` or a YAML fallback warning
+- `First S10 PointCloud2 at time: ...`
+- repeated `[ LIO ] Update Voxel Map`
+- repeated VIO logs such as `Retrieve ... visual sparse map` and `Append ... visual map points` when `img_en: 1`
+
+In RViz2:
+
+- `Global Options -> Fixed Frame` should be `camera_init`
+- `mapping -> currPoints` should be enabled
+- the main point cloud display should show `/cloud_registered`
+
+The default RViz view in [`rviz_cfg/fast_livo2.rviz`](rviz_cfg/fast_livo2.rviz) is already adjusted for the current short-range S10 setup.
+
+### 5.4 Useful launch overrides
+
+Disable RViz:
+
+```bash
+ros2 launch fast_livo s10u_bringup.launch.py rviz:=false
+```
+
+Use a different device IP:
+
+```bash
+ros2 launch fast_livo s10u_bringup.launch.py camera_ip:=192.168.100.100
+```
+
+If the driver is already running separately:
+
+```bash
+ros2 launch fast_livo s10u_bringup.launch.py launch_driver:=false
+```
+
+Override the startup delay if needed:
+
+```bash
+ros2 launch fast_livo s10u_bringup.launch.py mapping_start_delay:=8.0
+```
+
+## 6. Quick runtime checks
+
+Check that raw topics are alive:
+
+```bash
+ros2 topic hz /lx_camera_node/LxCamera_LidarCloud
+ros2 topic hz /lx_camera_node/LxCamera_Rgb
+ros2 topic hz /lx_camera_node/LxCamera_Imu
+```
+
+Check the first registered map cloud:
+
+```bash
+ros2 topic echo /cloud_registered --once
+```
+
+Expected:
+
+- `header.frame_id: camera_init`
+
+Check that the RGB/ToF extrinsic TF is present:
+
+```bash
+ros2 run tf2_ros tf2_echo mrdvs_tof mrdvs_rgb
+```
+
+If TF is not available, the system will fall back to `extrin_calib.Rcl` and `extrin_calib.Pcl` from the YAML file.
+
+## 7. Main config files
+
+S10 runtime config:
+
+- [`config/s10u_pointcloud2_ros2.yaml`](config/s10u_pointcloud2_ros2.yaml)
+
+S10 camera intrinsics:
+
+- [`config/camera_s10u.yaml`](config/camera_s10u.yaml)
+
+Primary launch files:
+
+- [`launch/s10u_bringup.launch.py`](launch/s10u_bringup.launch.py)
+- [`launch/s10u_mapping.launch.py`](launch/s10u_mapping.launch.py)
+
+RViz config:
+
+- [`rviz_cfg/fast_livo2.rviz`](rviz_cfg/fast_livo2.rviz)
+
+## 8. Parameters you will most likely tune
+
+The current config runs, but drift should be expected until timing, noise, and extrinsics are tuned for your exact device and motion pattern.
+
+The most important parameters are below.
+
+### 8.1 Time alignment
+
+File: [`config/s10u_pointcloud2_ros2.yaml`](config/s10u_pointcloud2_ros2.yaml)
+
+- `time_offset.img_time_offset`
+  - shifts RGB timestamps before synchronization
+  - useful when the image consistently arrives earlier or later than the LiDAR update time
+
+- `time_offset.image_sync_slack`
+  - normal steady-state tolerance for minor image/LIO timestamp mismatch
+  - if too small, you may see extra `Data Cut`
+  - if too large, bad pairings may slip through
+
+- `time_offset.startup_image_sync_slack`
+  - wider startup-only tolerance to absorb first-frame jitter
+  - this reduces startup image drops without loosening normal runtime matching too much
+
+- `time_offset.lidar_time_offset`
+  - shifts LiDAR message header time
+  - keep this at `0.0` unless you have measured a real bias
+
+- `time_offset.imu_time_offset`
+  - shifts IMU timestamps
+  - adjust only if you have measured IMU lead/lag
+
+- `time_offset.exposure_time_init`
+  - exposure midpoint compensation
+  - usually leave at `0.0` first, then tune after basic sync is stable
+
+### 8.2 Point cloud preprocessing
+
+File: [`config/s10u_pointcloud2_ros2.yaml`](config/s10u_pointcloud2_ros2.yaml)
+
+- `preprocess.blind`
+  - minimum usable range
+  - very important on S10 Ultra at short range
+  - if set too high, all close points may be filtered and mapping will appear empty
+
+- `preprocess.filter_size_surf`
+  - voxel downsample leaf size before registration
+  - smaller values preserve detail but increase compute and may amplify noise
+
+- `preprocess.point_filter_num`
+  - point thinning ratio in preprocessing
+  - increasing it reduces compute, but can weaken constraints
+
+- `preprocess.pointcloud2.*`
+  - field names and timestamp interpretation for MRDVS PointCloud2
+  - only change these if the driver layout changes
+
+Useful fields:
+
+- `x_field`
+- `y_field`
+- `z_field`
+- `intensity_field`
+- `timestamp_field`
+- `timestamp_unit`
+- `timestamp_scale_to_ms`
+- `timestamp_is_relative`
+
+### 8.3 IMU noise and initialization
+
+File: [`config/s10u_pointcloud2_ros2.yaml`](config/s10u_pointcloud2_ros2.yaml)
+
+- `imu.acc_cov`
+  - accelerometer measurement covariance
+  - too small can over-trust noisy accel data
+
+- `imu.gyr_cov`
+  - gyro measurement covariance
+  - too small can over-trust angular rate noise
+
+- `imu.b_acc_cov`
+  - accelerometer bias random walk covariance
+
+- `imu.b_gyr_cov`
+  - gyro bias random walk covariance
+
+- `imu.imu_int_frame`
+  - IMU integration batch size
+
+- `uav.gravity_align_en`
+  - keep enabled unless you intentionally disable gravity alignment for debugging
+
+If the trajectory drifts even when standing still, start by checking these parameters and the IMU data quality.
+
+### 8.4 LIO backend
+
+File: [`config/s10u_pointcloud2_ros2.yaml`](config/s10u_pointcloud2_ros2.yaml)
+
+- `lio.max_iterations`
+  - ICP / state estimation iteration budget
+  - higher is slower but can improve convergence in difficult scenes
+
+- `lio.dept_err`
+  - depth residual noise model
+
+- `lio.beam_err`
+  - beam angular / geometric error model
+
+- `lio.min_eigen_value`
+  - degeneracy threshold
+  - increasing it makes acceptance stricter
+
+- `lio.voxel_size`
+  - map voxel size
+  - too large blurs geometry, too small increases noise and compute
+
+- `lio.max_layer`
+- `lio.max_points_num`
+- `lio.layer_init_num`
+  - voxel map structure density and growth behavior
+
+### 8.5 VIO frontend
+
+File: [`config/s10u_pointcloud2_ros2.yaml`](config/s10u_pointcloud2_ros2.yaml)
+
+- `vio.max_iterations`
+  - visual update iteration count
+
+- `vio.outlier_threshold`
+  - photometric / tracking outlier rejection threshold
+  - if too tight, you lose visual constraints
+  - if too loose, bad image constraints can add drift
+
+- `vio.img_point_cov`
+  - visual point covariance
+
+- `vio.patch_size`
+  - patch size for direct image alignment
+
+- `vio.patch_pyrimid_level`
+  - image pyramid depth
+
+- `vio.raycast_en`
+  - additional raycast path; keep off unless you are explicitly testing it
+
+- `vio.inverse_composition_en`
+  - direct alignment variant
+
+- `vio.exposure_estimate_en`
+  - exposure compensation during direct alignment
+
+- `vio.inv_expo_cov`
+  - inverse exposure covariance
+
+If drift grows mainly during texture-poor or motion-blurred sequences, tune these after time sync and extrinsics are already reasonable.
+
+### 8.6 Extrinsics
+
+File: [`config/s10u_pointcloud2_ros2.yaml`](config/s10u_pointcloud2_ros2.yaml)
+
+- `extrin_calib.extrinsic_T`
+- `extrin_calib.extrinsic_R`
+  - LiDAR to IMU extrinsic used by the estimator
+
+- `extrin_calib.use_tf_camera_extrinsic`
+  - if `true`, the system tries to read `mrdvs_tof -> mrdvs_rgb` from TF at startup
+
+- `extrin_calib.camera_tf_parent`
+- `extrin_calib.camera_tf_child`
+- `extrin_calib.camera_tf_timeout_sec`
+  - TF lookup source and timeout
+
+- `extrin_calib.Rcl`
+- `extrin_calib.Pcl`
+  - fallback LiDAR-to-camera extrinsic used if TF is unavailable
+
+Incorrect extrinsics are one of the fastest ways to create consistent drift.
+
+### 8.7 Camera intrinsics
+
+File: [`config/camera_s10u.yaml`](config/camera_s10u.yaml)
+
+- `cam_model`
+- `cam_fx`
+- `cam_fy`
+- `cam_cx`
+- `cam_cy`
+- `cam_d0` .. `cam_d4`
+- `scale`
+
+Important:
+
+- `scale` changes the internal image resolution used by VIO
+- it is not an optical calibration value
+- reducing `scale` lowers compute but can weaken tracking
+
+## 9. Recommended tuning order for drift
+
+Do not tune everything at once. Use this order:
+
+1. Confirm the map is visible in RViz and `/cloud_registered` is stable.
+2. Confirm raw RGB, LiDAR, and IMU rates are stable.
+3. Confirm `mrdvs_tof -> mrdvs_rgb` TF matches the device and is being loaded.
+4. Tune time alignment:
+   `img_time_offset`, `image_sync_slack`, `startup_image_sync_slack`
+5. Tune close-range LiDAR preprocessing:
+   `preprocess.blind`, `filter_size_surf`
+6. Tune IMU covariances:
+   `acc_cov`, `gyr_cov`, `b_acc_cov`, `b_gyr_cov`
+7. Tune LIO map parameters:
+   `voxel_size`, `max_iterations`, `min_eigen_value`
+8. Tune VIO thresholds only after the above are stable.
+9. Revisit the camera model only if drift still suggests projection model mismatch.
+
+## 10. Recommended logging workflow while tuning
+
+For parameter tuning, use:
+
+```bash
+ros2 launch fast_livo s10u_bringup.launch.py rviz:=false
+```
+
+Watch these log patterns:
+
+- `Dropping empty point cloud after preprocessing`
+  - usually means `preprocess.blind` is too large for the current range
+
+- `[ Data Cut ] Dropping stale image frame`
+  - usually means time sync is still off
+
+- `[ Data Cut ] Clamping minor image lag`
+  - small startup jitter was absorbed; this is usually acceptable
+
+- repeated `[ LIO ] Update Voxel Map`
+  - LIO is alive
+
+- repeated VIO `Retrieve`, `Append`, `computeJacobianAndUpdateEKF`
+  - visual updates are alive
+
+## 11. Upstream references
+
+This work is based on the FAST-LIVO2 project from HKU MARS Lab.
+
+Useful references:
+
+- FAST-LIVO2 paper: https://arxiv.org/pdf/2408.14035
+- FAST-LIVO paper: https://arxiv.org/pdf/2203.00893
+- FAST-Calib: https://www.arxiv.org/pdf/2507.17210
+
+## 12. License
+
+The original FAST-LIVO2 source is released under GPLv2.
