@@ -5,7 +5,7 @@ import os
 from launch import LaunchDescription
 from launch.actions import DeclareLaunchArgument, TimerAction
 from launch.conditions import IfCondition, UnlessCondition
-from launch.substitutions import LaunchConfiguration
+from launch.substitutions import LaunchConfiguration, PythonExpression
 from launch_ros.actions import Node
 from launch_ros.parameter_descriptions import ParameterValue
 from ament_index_python.packages import get_package_share_directory
@@ -25,6 +25,7 @@ def generate_launch_description():
     use_sim_time = LaunchConfiguration("use_sim_time")
     load_camera_params = LaunchConfiguration("load_camera_params")
     params_file = LaunchConfiguration("params_file")
+    mode_params_file = LaunchConfiguration("mode_params_file")
     camera_params_file = LaunchConfiguration("camera_params_file")
     rviz_config = LaunchConfiguration("rviz_config")
     img_en = LaunchConfiguration("img_en")
@@ -39,11 +40,21 @@ def generate_launch_description():
     use_tf_camera_extrinsic = LaunchConfiguration("use_tf_camera_extrinsic")
     lio_voxel_size = LaunchConfiguration("lio_voxel_size")
     lio_max_iterations = LaunchConfiguration("lio_max_iterations")
+    lio_max_iterations_full_frame = LaunchConfiguration("lio_max_iterations_full_frame")
+    lio_max_iterations_low_exposure = LaunchConfiguration("lio_max_iterations_low_exposure")
+    lio_max_iterations_high_exposure = LaunchConfiguration("lio_max_iterations_high_exposure")
     lio_min_eigen_value = LaunchConfiguration("lio_min_eigen_value")
     lio_min_effective_features = LaunchConfiguration("lio_min_effective_features")
     lio_max_average_residual = LaunchConfiguration("lio_max_average_residual")
     lio_occlusion_guard_min_bad_frames = LaunchConfiguration("lio_occlusion_guard_min_bad_frames")
     lio_occlusion_guard_freeze_frames = LaunchConfiguration("lio_occlusion_guard_freeze_frames")
+    lio_distance_exposure_weight_enabled = LaunchConfiguration("lio_distance_exposure_weight_enabled")
+    lio_distance_exposure_weight_log = LaunchConfiguration("lio_distance_exposure_weight_log")
+    de_weight_model = LaunchConfiguration("de_weight_model")
+    de_weight_eta = LaunchConfiguration("de_weight_eta")
+    de_weight_alpha_h = LaunchConfiguration("de_weight_alpha_h")
+    lio_distance_exposure_weight_log_interval = LaunchConfiguration("lio_distance_exposure_weight_log_interval")
+    lio_distance_exposure_weight_stats_csv = LaunchConfiguration("lio_distance_exposure_weight_stats_csv")
     lio_max_points_num = LaunchConfiguration("lio_max_points_num")
     vio_max_iterations = LaunchConfiguration("vio_max_iterations")
     vio_img_point_cov = LaunchConfiguration("vio_img_point_cov")
@@ -60,7 +71,15 @@ def generate_launch_description():
     suppress_pose_on_lost = LaunchConfiguration("suppress_pose_on_lost")
     runtime_summary_enabled = LaunchConfiguration("runtime_summary_enabled")
     runtime_summary_topic = LaunchConfiguration("runtime_summary_topic")
+    paper_interleaved_segment_frame = LaunchConfiguration("paper_interleaved_segment_frame")
+    interleaved_debug_log = LaunchConfiguration("interleaved_debug_log")
+    interleaved_map_first_appearance_only = LaunchConfiguration("interleaved_map_first_appearance_only")
+    interleaved_abort_on_timing_error = LaunchConfiguration("interleaved_abort_on_timing_error")
+    interleaved_abort_on_double_deskew = LaunchConfiguration("interleaved_abort_on_double_deskew")
     camera_param_ready_delay = LaunchConfiguration("camera_param_ready_delay")
+    effective_mode_params_file = PythonExpression([
+        "'", mode_params_file, "' if '", mode_params_file, "' != '' else '", default_params, "'"
+    ])
 
     def make_mapping_node(*, condition=None):
         return Node(
@@ -71,6 +90,7 @@ def generate_launch_description():
             output="screen",
             parameters=[
                 params_file,
+                effective_mode_params_file,
                 {
                     "use_sim_time": use_sim_time,
                     "common.img_en": ParameterValue(img_en, value_type=int),
@@ -86,11 +106,21 @@ def generate_launch_description():
                     "extrin_calib.use_tf_camera_extrinsic": ParameterValue(use_tf_camera_extrinsic, value_type=bool),
                     "lio.voxel_size": ParameterValue(lio_voxel_size, value_type=float),
                     "lio.max_iterations": ParameterValue(lio_max_iterations, value_type=int),
+                    "lio.max_iterations_full_frame": ParameterValue(lio_max_iterations_full_frame, value_type=int),
+                    "lio.max_iterations_low_exposure": ParameterValue(lio_max_iterations_low_exposure, value_type=int),
+                    "lio.max_iterations_high_exposure": ParameterValue(lio_max_iterations_high_exposure, value_type=int),
                     "lio.min_eigen_value": ParameterValue(lio_min_eigen_value, value_type=float),
                     "lio.min_effective_features": ParameterValue(lio_min_effective_features, value_type=int),
                     "lio.max_average_residual": ParameterValue(lio_max_average_residual, value_type=float),
                     "lio.occlusion_guard_min_bad_frames": ParameterValue(lio_occlusion_guard_min_bad_frames, value_type=int),
                     "lio.occlusion_guard_freeze_frames": ParameterValue(lio_occlusion_guard_freeze_frames, value_type=int),
+                    "lio.distance_exposure_weight_enabled": ParameterValue(lio_distance_exposure_weight_enabled, value_type=bool),
+                    "de_weight.model": de_weight_model,
+                    "de_weight.eta": ParameterValue(de_weight_eta, value_type=float),
+                    "de_weight.alpha_h": ParameterValue(de_weight_alpha_h, value_type=float),
+                    "lio.distance_exposure_weight_log": ParameterValue(lio_distance_exposure_weight_log, value_type=bool),
+                    "lio.distance_exposure_weight_log_interval": ParameterValue(lio_distance_exposure_weight_log_interval, value_type=int),
+                    "lio.distance_exposure_weight_stats_csv": lio_distance_exposure_weight_stats_csv,
                     "lio.max_points_num": ParameterValue(lio_max_points_num, value_type=int),
                     "vio.max_iterations": ParameterValue(vio_max_iterations, value_type=int),
                     "vio.img_point_cov": ParameterValue(vio_img_point_cov, value_type=int),
@@ -106,6 +136,11 @@ def generate_launch_description():
                     "runtime.control.suppress_pose_on_lost": ParameterValue(suppress_pose_on_lost, value_type=bool),
                     "runtime.diagnostics.summary_enabled": ParameterValue(runtime_summary_enabled, value_type=bool),
                     "runtime.diagnostics.summary_topic": runtime_summary_topic,
+                    "paper_interleaved_segment_frame": ParameterValue(paper_interleaved_segment_frame, value_type=bool),
+                    "interleaved_debug_log": ParameterValue(interleaved_debug_log, value_type=bool),
+                    "interleaved_map_first_appearance_only": ParameterValue(interleaved_map_first_appearance_only, value_type=bool),
+                    "interleaved_abort_on_timing_error": ParameterValue(interleaved_abort_on_timing_error, value_type=bool),
+                    "interleaved_abort_on_double_deskew": ParameterValue(interleaved_abort_on_double_deskew, value_type=bool),
                 },
             ],
         )
@@ -115,6 +150,7 @@ def generate_launch_description():
         DeclareLaunchArgument("use_sim_time", default_value="false"),       # 真机必须保持 false；只有存在 /clock 时才改成 true。
         DeclareLaunchArgument("load_camera_params", default_value="true"),  # 跑 VIO 时必须开启，因为 vikit 要从 parameter_blackboard 读相机内参。
         DeclareLaunchArgument("params_file", default_value=default_params), # S10 主运行参数 YAML。
+        DeclareLaunchArgument("mode_params_file", default_value=""),        # 可选 M0-M4 语义参数；为空时回退到主参数，避免加载空路径。
         DeclareLaunchArgument("camera_params_file", default_value=default_cam_params), # 提供给 parameter_blackboard 的相机内参 YAML。
         DeclareLaunchArgument("rviz_config", default_value=default_rviz),   # RViz 布局和固定坐标系配置。
         DeclareLaunchArgument("img_en", default_value="1"),                 # 1：LIVO；0：LIO-only。这里会覆盖 YAML 的 `common.img_en`。
@@ -128,12 +164,22 @@ def generate_launch_description():
         DeclareLaunchArgument("img_time_offset", default_value="0.020"),    # RGB 相对 IMU 的时间偏移（秒）。当前设备短时实测从 0.010 提到 0.020 后，图像时间夹紧现象更少。
         DeclareLaunchArgument("use_tf_camera_extrinsic", default_value="false"), # false：直接使用固定 YAML 外参；true：启动时从 tf2 读取一次后锁定。
         DeclareLaunchArgument("lio_voxel_size", default_value="0.5"),       # S10 稳定基线地图体素。当前实测比 0.05 更不容易在长时间运行后失锁。
-        DeclareLaunchArgument("lio_max_iterations", default_value="10"),    # 贴近 ROS1 S10 参考值。
+        DeclareLaunchArgument("lio_max_iterations", default_value="10"),
+        DeclareLaunchArgument("lio_max_iterations_full_frame", default_value="10"),
+        DeclareLaunchArgument("lio_max_iterations_low_exposure", default_value="7"),
+        DeclareLaunchArgument("lio_max_iterations_high_exposure", default_value="3"),
+        DeclareLaunchArgument("de_weight_model", default_value="range_exposure"),
+        DeclareLaunchArgument("de_weight_eta", default_value="0.7"),
+        DeclareLaunchArgument("de_weight_alpha_h", default_value="0.5"),
         DeclareLaunchArgument("lio_min_eigen_value", default_value="0.0025"), # 贴近 ROS1 S10 参考值，减少弱平面和噪声平面进入匹配。
         DeclareLaunchArgument("lio_min_effective_features", default_value="50"), # 低于该值时跳过状态更新，避免弱约束坏帧直接写进轨迹。
         DeclareLaunchArgument("lio_max_average_residual", default_value="0.08"), # 高于该值时跳过状态更新，避免明显错配写进轨迹和地图。
         DeclareLaunchArgument("lio_occlusion_guard_min_bad_frames", default_value="2"), # 连续多少帧坏约束后触发遮挡保护冻结。
         DeclareLaunchArgument("lio_occlusion_guard_freeze_frames", default_value="8"), # 触发遮挡保护后连续冻结多少帧地图/状态更新。
+        DeclareLaunchArgument("lio_distance_exposure_weight_enabled", default_value="false"), # M3/M4 可由 mode yaml 顶层开关派生为 true；此参数供诊断显式覆盖。
+        DeclareLaunchArgument("lio_distance_exposure_weight_log", default_value="false"), # true：输出只读 DE_WEIGHT_STATS。
+        DeclareLaunchArgument("lio_distance_exposure_weight_log_interval", default_value="1"), # 权重统计输出间隔帧数。
+        DeclareLaunchArgument("lio_distance_exposure_weight_stats_csv", default_value=""), # 非空时将权重统计追加写入该 CSV。
         DeclareLaunchArgument("lio_max_points_num", default_value="50"),    # 贴近 ROS1 S10 参考值，降低地图体素负担。
         DeclareLaunchArgument("vio_max_iterations", default_value="5"),     # 视觉更新每层最大迭代次数。调小后更偏向“弱修正”。
         DeclareLaunchArgument("vio_img_point_cov", default_value="100"),    # 视觉点协方差。调大后更不信任视觉，对 LIO 更保守。
@@ -150,6 +196,11 @@ def generate_launch_description():
         DeclareLaunchArgument("suppress_pose_on_lost", default_value="true"),             # LOST 时是否暂停 odometry/mavros 位姿输出，避免错误位姿传给下游。
         DeclareLaunchArgument("runtime_summary_enabled", default_value="true"),           # 是否发布轻量级状态摘要 topic，适合现场直接 echo。
         DeclareLaunchArgument("runtime_summary_topic", default_value="/fast_livo/runtime_state_summary"), # 轻量级状态摘要话题名。
+        DeclareLaunchArgument("paper_interleaved_segment_frame", default_value="false"),  # 默认关闭；仅 M4 interleaved smoke test 显式开启。
+        DeclareLaunchArgument("interleaved_debug_log", default_value="false"),            # 打印 SEGMENT/RECON/MAP/RESIDUAL 诊断日志。
+        DeclareLaunchArgument("interleaved_map_first_appearance_only", default_value="true"), # 同一 segment 只允许首次入图。
+        DeclareLaunchArgument("interleaved_abort_on_timing_error", default_value="true"), # reconstructed frame 时间 sanity fail 时丢弃该帧。
+        DeclareLaunchArgument("interleaved_abort_on_double_deskew", default_value="true"), # raw-to-recon-ref 保护开关，当前仅日志约束。
         DeclareLaunchArgument("camera_param_ready_delay", default_value="1.0"),          # 黑板参数节点启动后，额外等待多久再拉起主节点，避免远端参数服务竞态。
 
         # 相机参数黑板。

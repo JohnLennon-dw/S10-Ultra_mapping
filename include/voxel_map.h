@@ -50,6 +50,16 @@ typedef struct VoxelMapConfig
   double max_average_residual_;
   int occlusion_guard_min_bad_frames_;
   int occlusion_guard_freeze_frames_;
+  bool distance_exposure_weight_enabled_;
+  bool distance_exposure_weight_log_;
+  int distance_exposure_weight_log_interval_;
+  double distance_exposure_high_weight_eta_;
+  double distance_exposure_decay_lambda_;
+  std::string de_weight_model_ = "range_exposure";
+  double de_weight_alpha_h_ = 0.5;
+  double de_weight_w_min_ = 0.30;
+  std::string distance_exposure_weight_stats_csv_;
+  std::string paper_mode_name_;
 
   // config of local map sliding
   double sliding_thresh;
@@ -71,7 +81,13 @@ typedef struct PointToPlane
   double eigen_value_;
   bool is_valid_;
   float dis_to_plane_;
-} PointToPlane;
+	  uint8_t exposure_id_;
+	  bool has_exposure_id_;
+	  double range_m_;
+	  double distance_exposure_weight_;
+	  uint64_t segment_id_;
+	  bool has_segment_id_;
+	} PointToPlane;
 
 typedef struct VoxelPlane
 {
@@ -205,6 +221,7 @@ public:
   double last_average_residual_ = 0.0;
   int consecutive_bad_measurements_ = 0;
   int freeze_remaining_frames_ = 0;
+  double current_frame_time_ = 0.0;
 
   PointCloudXYZI::Ptr feats_undistort_;
   PointCloudXYZI::Ptr feats_down_body_;
@@ -227,8 +244,10 @@ public:
   int effct_feat_num_;
   std::vector<M3D> cross_mat_list_;
   std::vector<M3D> body_cov_list_;
-  std::vector<pointWithVar> pv_list_;
-  std::vector<PointToPlane> ptpl_list_;
+	  std::vector<pointWithVar> pv_list_;
+	  std::vector<PointToPlane> ptpl_list_;
+	  std::vector<uint64_t> feats_down_segment_ids_;
+	  std::vector<uint8_t> feats_down_segment_id_valid_;
 
   VoxelMapManager(VoxelMapConfig &config_setting, std::unordered_map<VOXEL_LOCATION, VoxelOctoTree *> &voxel_map)
       : config_setting_(config_setting), voxel_map_(voxel_map)

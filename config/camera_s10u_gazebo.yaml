@@ -1,0 +1,21 @@
+/**:
+  ros__parameters:
+    # Gazebo S10 RGB camera model for simulation-only LIVO smoke tests.
+    #
+    # These intrinsics intentionally mirror the real S10 RGB CameraInfo that
+    # was captured from `/lx_camera_node/LxCamera_RgbInfo`, so FAST-LIVO2 can
+    # use the same image geometry in simulation.  This file does not make the
+    # Gazebo camera a physical S10 optical/ISP model.
+    cam_model: Pinhole
+    cam_width: 1280
+    cam_height: 1080
+    scale: 0.5
+    cam_fx: 411.468627930
+    cam_fy: 411.539794922
+    cam_cx: 643.397338867
+    cam_cy: 506.187194824
+    cam_d0: 0.0
+    cam_d1: 0.0
+    cam_d2: 0.0
+    cam_d3: 0.0
+    cam_d4: 0.0

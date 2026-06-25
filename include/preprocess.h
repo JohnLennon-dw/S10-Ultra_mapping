@@ -206,6 +206,7 @@ public:
                                   const std::string &roi_field,
                                   const std::string &row_field,
                                   const std::string &col_field,
+                                  const std::string &exposure_field,
                                   fast_livo::data_contract::TimestampUnit timestamp_unit,
                                   double timestamp_scale_to_ms,
                                   bool timestamp_is_relative,
@@ -229,6 +230,7 @@ public:
   std::string pointcloud2_roi_field;
   std::string pointcloud2_row_field;
   std::string pointcloud2_col_field;
+  std::string pointcloud2_exposure_field;
   fast_livo::data_contract::TimestampUnit pointcloud2_timestamp_unit;
   double pointcloud2_timestamp_scale_to_ms;
   bool pointcloud2_timestamp_is_relative;
@@ -238,6 +240,9 @@ public:
   double pointcloud2_frame_duration_ms;
   bool pointcloud2_fixed_duration_logged;
   PointTimeDecisionSummary last_point_time_summary;
+  std::vector<double> last_point_abs_time_sec;
+  bool last_point_abs_time_available;
+  bool last_point_abs_time_header_aligned;
   std::size_t point_time_non_monotonic_count;
   std::size_t point_time_sort_applied_count;
   std::size_t point_time_normalization_applied_count;

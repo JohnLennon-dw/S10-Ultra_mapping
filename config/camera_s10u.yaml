@@ -7,12 +7,12 @@
     cam_width: 1280                                         # S10 驱动输出的原始 RGB 宽度。
     cam_height: 1080                                        # S10 驱动输出的原始 RGB 高度。
     scale: 0.5                                              # VIO 内部使用的图像缩放。越小越快，但视觉约束也会变弱。
-    cam_fx: 411.468627930
-    cam_fy: 411.539794922
-    cam_cx: 643.397338867
-    cam_cy: 506.187194824
-    cam_d0: 0.0                                             # 设备给出的 RGB RADTAN_5 畸变系数。
-    cam_d1: 0.0
-    cam_d2: 0.0
-    cam_d3: 0.0
-    cam_d4: 0.0
+    cam_fx: 414.596557617
+    cam_fy: 414.407073975
+    cam_cx: 679.833007813
+    cam_cy: 534.476745605
+    cam_d0: 0.826477885                                      # RADTAN k1
+    cam_d1: 0.442504585                                      # RADTAN k2
+    cam_d2: -0.000065375                                     # RADTAN p1
+    cam_d3: 0.000160837                                      # RADTAN p2
+    cam_d4: 0.010750560                                      # RADTAN k3

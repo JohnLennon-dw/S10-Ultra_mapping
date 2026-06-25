@@ -32,10 +32,14 @@ which is included as part of this source code package.
 #include <nav_msgs/msg/path.hpp>
 #include <vikit/camera_loader.h>
 #include <atomic>
+#include <limits>
+#include <unordered_set>
 
 class LIVMapper
 {
 public:
+  enum class CurrentExposureType : uint8_t { FULL_FRAME = 0, L_ONLY = 1, H_ONLY = 2, INTERLEAVED_RECON = 3 };
+
   LIVMapper(rclcpp::Node::SharedPtr &node, std::string node_name);
   ~LIVMapper();
   void initializeSubscribersAndPublishers(rclcpp::Node::SharedPtr &nh, image_transport::ImageTransport &it_);
@@ -57,14 +61,27 @@ public:
   void pointBodyToWorld(const PointType &pi, PointType &po);
   void RGBpointBodyLidarToIMU(PointType const *const pi, PointType *const po);
   void RGBpointBodyToWorld(PointType const *const pi, PointType *const po);
-  void standard_pcl_cbk(const sensor_msgs::msg::PointCloud2::ConstSharedPtr &msg);
-  void livox_pcl_cbk(const livox_ros_driver2::msg::CustomMsg::ConstSharedPtr &msg_in);
+	  void standard_pcl_cbk(const sensor_msgs::msg::PointCloud2::ConstSharedPtr &msg);
+	  void livox_pcl_cbk(const livox_ros_driver2::msg::CustomMsg::ConstSharedPtr &msg_in);
   void imu_cbk(const sensor_msgs::msg::Imu::ConstSharedPtr &msg_in);
   void img_cbk(const sensor_msgs::msg::Image::ConstSharedPtr &msg_in);
   void validatePointCloud2Contract(const sensor_msgs::msg::PointCloud2 &msg,
                                    const fast_livo::sensor_bridge::PointTimeAssessment *point_time_assessment = nullptr);
-  void validateImuContract(const sensor_msgs::msg::Imu &msg);
-  void updateRuntimeState(bool measurement_available);
+	  void validateImuContract(const sensor_msgs::msg::Imu &msg);
+	  std::size_t pushLidarFrameToBuffer(const PointCloudXYZI::Ptr &cloud,
+	                                     double frame_beg_time,
+	                                     double frame_end_time,
+	                                     CurrentExposureType exposure_type,
+	                                     bool is_interleaved = false,
+	                                     uint64_t recon_id = 0,
+	                                     uint64_t segment_id_a = 0,
+	                                     uint64_t segment_id_b = 0,
+	                                     uint8_t exposure_id_a = 0,
+	                                     uint8_t exposure_id_b = 0,
+	                                     const std::vector<uint64_t> &point_segment_ids = {});
+	  void popLidarFrameFromBuffer();
+	  void clearLidarFrameBuffers();
+	  void updateRuntimeState(bool measurement_available);
   void publishRuntimeDiagnostics();
   void publishRuntimeStateSummary();
   void beginShutdown();
@@ -209,7 +226,57 @@ public:
   int64_t input_validation_last_imu_stamp_ns = 0;
   fast_livo::data_contract::TimestampUnit pointcloud2_contract_timestamp_unit = fast_livo::data_contract::TimestampUnit::kUnknown;
   bool runtime_state_machine_enabled = true;
-  bool runtime_state_log_transitions = true;
+
+	  // Paper sliding frame: 20Hz L/H sequential update
+	  bool paper_exposure_sliding_frame_enabled = false;
+	  bool paper_interleaved_segment_frame_enabled = false;
+	  bool interleaved_debug_log = false;
+	  bool interleaved_map_first_appearance_only = true;
+	  bool interleaved_abort_on_timing_error = true;
+	  bool interleaved_abort_on_double_deskew = true;
+	  int exposure_seq_recon_index_ = 0;
+	  bool exposure_seq_composition_logged_ = false;
+
+  // Iteration policy: per-exposure max iterations
+  int max_iterations_full_frame = 10;
+  int max_iterations_low_exposure = 7;
+  int max_iterations_high_exposure = 3;
+	  CurrentExposureType current_exposure_type_ = CurrentExposureType::FULL_FRAME;
+	  std::deque<CurrentExposureType> lid_exposure_type_buffer_;
+	  struct SegmentCloud
+	  {
+	    uint64_t segment_id = 0;
+	    uint64_t source_frame_index = 0;
+	    uint8_t exposure_id = 0;
+	    double t_start = 0.0;
+	    double t_end = 0.0;
+	    double t_ref = 0.0;
+	    PointCloudXYZI::Ptr raw_points;
+	    std::vector<double> point_abs_time_sec;
+	    bool inserted_to_map = false;
+	    SegmentCloud() : raw_points(new PointCloudXYZI()) {}
+	  };
+	  std::deque<SegmentCloud> interleaved_segment_buffer_;
+	  std::deque<double> lid_frame_end_time_buffer_;
+	  std::deque<bool> lid_interleaved_frame_buffer_;
+	  std::deque<uint64_t> lid_recon_id_buffer_;
+	  std::deque<uint64_t> lid_segment_id_a_buffer_;
+	  std::deque<uint64_t> lid_segment_id_b_buffer_;
+	  std::deque<uint8_t> lid_segment_exposure_id_a_buffer_;
+	  std::deque<uint8_t> lid_segment_exposure_id_b_buffer_;
+	  std::deque<std::vector<uint64_t>> lid_point_segment_id_buffer_;
+	  std::vector<uint64_t> current_lidar_point_segment_ids_;
+	  bool current_lidar_frame_is_interleaved_ = false;
+	  uint64_t current_recon_id_ = 0;
+	  uint64_t current_segment_id_a_ = 0;
+	  uint64_t current_segment_id_b_ = 0;
+	  uint8_t current_segment_exposure_id_a_ = 0;
+	  uint8_t current_segment_exposure_id_b_ = 0;
+	  uint64_t next_interleaved_segment_id_ = 0;
+	  uint64_t next_interleaved_recon_id_ = 0;
+	  uint64_t interleaved_source_frame_index_ = 0;
+	  std::unordered_set<uint64_t> inserted_segment_ids_;
+	  bool runtime_state_log_transitions = true;
   bool runtime_diagnostics_enabled = true;
   std::string runtime_diagnostics_topic = "/fast_livo/diagnostics/runtime_state";
   bool runtime_state_summary_enabled = true;

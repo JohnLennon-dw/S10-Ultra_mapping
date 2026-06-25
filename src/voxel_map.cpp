@@ -11,7 +11,176 @@ which is included as part of this source code package.
 */
 
 #include "voxel_map.h"
+#include <algorithm>
+#include <limits>
+#include <sstream>
 using namespace Eigen;
+
+namespace
+{
+std::string inferPaperModeName(const bool sliding_frame,
+                               const bool roi_undistortion,
+                               const bool distance_exposure_weight,
+                               const bool base_deskew)
+{
+  if (base_deskew && !sliding_frame && !roi_undistortion && !distance_exposure_weight) return "M0";
+  if (base_deskew && !sliding_frame && roi_undistortion && !distance_exposure_weight) return "M1";
+  if (base_deskew && sliding_frame && roi_undistortion && !distance_exposure_weight) return "M2";
+  if (base_deskew && sliding_frame && !roi_undistortion && distance_exposure_weight) return "M3";
+  if (base_deskew && sliding_frame && roi_undistortion && distance_exposure_weight) return "M4";
+  return "CUSTOM";
+}
+
+double computeDistanceExposureWeight(const PointToPlane &ptpl, const VoxelMapConfig &config)
+{
+  if (!config.distance_exposure_weight_enabled_ || !ptpl.has_exposure_id_)
+  {
+    return 1.0;
+  }
+  const bool is_high = (ptpl.exposure_id_ == 1);
+  const double range_m = std::isfinite(ptpl.range_m_) && ptpl.range_m_ > 0.0 ? ptpl.range_m_ : ptpl.point_b_.norm();
+
+  if (config.de_weight_model_ == "h_scalar")
+  {
+    // Model B: constant scalar weight for high-exposure residuals only
+    const double weight = is_high ? config.de_weight_alpha_h_ : 1.0;
+    return std::isfinite(weight) && weight > 0.0 ? weight : 1.0;
+  }
+  else if (config.de_weight_model_ == "range_floor")
+  {
+    // Model C: range-exposure weight with minimum floor
+    double dw = 1.0 / (1.0 + config.distance_exposure_decay_lambda_ * range_m * range_m);
+    dw = std::max(dw, config.de_weight_w_min_);
+    const double ew = is_high ? config.distance_exposure_high_weight_eta_ : 1.0;
+    const double weight = ew * dw;
+    return std::isfinite(weight) && weight > 0.0 ? weight : 1.0;
+  }
+  // Default: Model A (range_exposure)
+  const double distance_weight = 1.0 / (1.0 + config.distance_exposure_decay_lambda_ * range_m * range_m);
+  const double exposure_weight = is_high ? config.distance_exposure_high_weight_eta_ : 1.0;
+  const double weight = exposure_weight * distance_weight;
+  return std::isfinite(weight) && weight > 0.0 ? weight : 1.0;
+}
+
+struct DistanceExposureWeightStats
+{
+  int total = 0;
+  int weighted = 0;
+  int missing = 0;
+  int default_weight = 0;
+  int exposure0 = 0;
+  int exposure1 = 0;
+  double range_min = std::numeric_limits<double>::infinity();
+  double range_max = 0.0;
+  double range_sum = 0.0;
+  double weight_min = std::numeric_limits<double>::infinity();
+  double weight_max = 0.0;
+  double weight_sum = 0.0;
+  double weight_sq_sum = 0.0;
+  double exposure0_weight_sum = 0.0;
+  double exposure1_weight_sum = 0.0;
+};
+
+void updateDistanceExposureWeightStats(DistanceExposureWeightStats &stats, const PointToPlane &ptpl, const double weight)
+{
+  ++stats.total;
+  if (!ptpl.has_exposure_id_)
+  {
+    ++stats.missing;
+    ++stats.default_weight;
+    return;
+  }
+  ++stats.weighted;
+  if (std::abs(weight - 1.0) < 1.0e-12)
+  {
+    ++stats.default_weight;
+  }
+  const double range_m = std::isfinite(ptpl.range_m_) && ptpl.range_m_ > 0.0 ? ptpl.range_m_ : ptpl.point_b_.norm();
+  stats.range_min = std::min(stats.range_min, range_m);
+  stats.range_max = std::max(stats.range_max, range_m);
+  stats.range_sum += range_m;
+  stats.weight_min = std::min(stats.weight_min, weight);
+  stats.weight_max = std::max(stats.weight_max, weight);
+  stats.weight_sum += weight;
+  stats.weight_sq_sum += weight * weight;
+  if (ptpl.exposure_id_ == 0)
+  {
+    ++stats.exposure0;
+    stats.exposure0_weight_sum += weight;
+  }
+  else if (ptpl.exposure_id_ == 1)
+  {
+    ++stats.exposure1;
+    stats.exposure1_weight_sum += weight;
+  }
+}
+
+void emitDistanceExposureWeightStats(const DistanceExposureWeightStats &stats,
+                                     const VoxelMapConfig &config,
+                                     const int scan_count,
+                                     const double frame_time)
+{
+  if (!config.distance_exposure_weight_log_ || stats.total == 0)
+  {
+    return;
+  }
+  if (config.distance_exposure_weight_log_interval_ > 1 &&
+      (scan_count % config.distance_exposure_weight_log_interval_) != 0)
+  {
+    return;
+  }
+  const double weighted_den = stats.weighted > 0 ? static_cast<double>(stats.weighted) : 1.0;
+  const double weight_mean = stats.weight_sum / weighted_den;
+  const double weight_var = std::max(0.0, stats.weight_sq_sum / weighted_den - weight_mean * weight_mean);
+  const double weight_std = std::sqrt(weight_var);
+  const double range_mean = stats.weighted > 0 ? stats.range_sum / weighted_den : 0.0;
+  const double range_min = stats.weighted > 0 ? stats.range_min : 0.0;
+  const double range_max = stats.weighted > 0 ? stats.range_max : 0.0;
+  const double weight_min = stats.weighted > 0 ? stats.weight_min : 1.0;
+  const double weight_max = stats.weighted > 0 ? stats.weight_max : 1.0;
+  const double exp0_mean = stats.exposure0 > 0 ? stats.exposure0_weight_sum / static_cast<double>(stats.exposure0) : 0.0;
+  const double exp1_mean = stats.exposure1 > 0 ? stats.exposure1_weight_sum / static_cast<double>(stats.exposure1) : 0.0;
+
+  std::cout << "[ LIO ] DE_WEIGHT_STATS: frame_time=" << frame_time
+            << " mode=" << config.paper_mode_name_
+            << " weighted_residual_count=" << stats.weighted
+            << " total_residual_count=" << stats.total
+            << " missing_meta_count=" << stats.missing
+            << " default_weight_count=" << stats.default_weight
+            << " exposure0_count=" << stats.exposure0
+            << " exposure1_count=" << stats.exposure1
+            << " range_min=" << range_min
+            << " range_mean=" << range_mean
+            << " range_max=" << range_max
+            << " weight_min=" << weight_min
+            << " weight_mean=" << weight_mean
+            << " weight_max=" << weight_max
+            << " weight_std=" << weight_std
+            << " weight_exposure0_mean=" << exp0_mean
+            << " weight_exposure1_mean=" << exp1_mean
+            << " apply_target=R_inv" << std::endl;
+
+  if (!config.distance_exposure_weight_stats_csv_.empty())
+  {
+    const bool need_header = !std::ifstream(config.distance_exposure_weight_stats_csv_).good();
+    std::ofstream csv(config.distance_exposure_weight_stats_csv_, std::ios::app);
+    if (csv.is_open())
+    {
+      if (need_header)
+      {
+        csv << "frame_time,mode,weighted_residual_count,total_residual_count,missing_meta_count,default_weight_count,"
+               "exposure0_count,exposure1_count,range_min,range_mean,range_max,weight_min,weight_mean,weight_max,"
+               "weight_std,weight_exposure0_mean,weight_exposure1_mean,apply_target\n";
+      }
+      csv << frame_time << ',' << config.paper_mode_name_ << ',' << stats.weighted << ',' << stats.total << ','
+          << stats.missing << ',' << stats.default_weight << ',' << stats.exposure0 << ',' << stats.exposure1 << ','
+          << range_min << ',' << range_mean << ',' << range_max << ',' << weight_min << ',' << weight_mean << ','
+          << weight_max << ',' << weight_std << ',' << exp0_mean << ',' << exp1_mean << ",R_inv\n";
+    }
+  }
+}
+} // namespace
+
 void calcBodyCov(Eigen::Vector3d &pb, const float range_inc, const float degree_inc, Eigen::Matrix3d &cov)
 {
   if (pb[2] == 0) pb[2] = 0.0001;
@@ -47,10 +216,23 @@ void loadVoxelConfig(rclcpp::Node::SharedPtr &node, VoxelMapConfig &voxel_config
   node->declare_parameter<double>("lio.max_average_residual", 0.08);
   node->declare_parameter<int>("lio.occlusion_guard_min_bad_frames", 2);
   node->declare_parameter<int>("lio.occlusion_guard_freeze_frames", 8);
+  node->declare_parameter<bool>("lio.distance_exposure_weight_enabled", false);
+  node->declare_parameter<bool>("lio.distance_exposure_weight_log", false);
+  node->declare_parameter<int>("lio.distance_exposure_weight_log_interval", 1);
+  node->declare_parameter<double>("lio.distance_exposure_high_weight_eta", 0.7);
+  node->declare_parameter<double>("lio.distance_exposure_decay_lambda", 0.01);
+  node->declare_parameter<std::string>("lio.distance_exposure_weight_stats_csv", "");
 
   // Declaration of parameter of type std::vector<int> won't build, https://github.com/ros2/rclcpp/issues/1585  
   node->declare_parameter<vector<int64_t>>("lio.layer_init_num", std::vector<int64_t>{5,5,5,5,5}); 
   node->declare_parameter<int>("lio.max_points_num", 50);
+  // Declare H-residual model params
+  node->declare_parameter<std::string>("de_weight.model", "range_exposure");
+  node->declare_parameter<double>("de_weight.eta", 0.7);
+  node->declare_parameter<double>("de_weight.lambda", 0.01);
+	  node->declare_parameter<double>("de_weight.alpha_h", 0.5);
+	  node->declare_parameter<double>("de_weight.w_min", 0.30);
+
   node->declare_parameter<int>("lio.max_iterations", 5);
   node->declare_parameter<int>("lio.min_iterations", 5);
   node->declare_parameter<bool>("local_map.map_sliding_en", false);
@@ -70,6 +252,60 @@ void loadVoxelConfig(rclcpp::Node::SharedPtr &node, VoxelMapConfig &voxel_config
   node->get_parameter("lio.max_average_residual", voxel_config.max_average_residual_);
   node->get_parameter("lio.occlusion_guard_min_bad_frames", voxel_config.occlusion_guard_min_bad_frames_);
   node->get_parameter("lio.occlusion_guard_freeze_frames", voxel_config.occlusion_guard_freeze_frames_);
+  bool paper_exposure_sliding_frame_enabled = false;
+  bool paper_roi_undistortion_enabled = false;
+  bool paper_distance_exposure_weight_enabled = false;
+  bool paper_base_imu_deskew_enabled = false;
+  double paper_distance_exposure_high_weight_eta = 0.7;
+  double paper_distance_exposure_decay_lambda = 0.01;
+  node->get_parameter("enable_exposure_sliding_frame", paper_exposure_sliding_frame_enabled);
+  node->get_parameter("enable_roi_undistortion", paper_roi_undistortion_enabled);
+  node->get_parameter("enable_distance_exposure_weight", paper_distance_exposure_weight_enabled);
+  node->get_parameter("enable_base_imu_deskew", paper_base_imu_deskew_enabled);
+  node->get_parameter("distance_exposure_high_weight_eta", paper_distance_exposure_high_weight_eta);
+  node->get_parameter("distance_exposure_decay_lambda", paper_distance_exposure_decay_lambda);
+  node->get_parameter("lio.distance_exposure_weight_enabled", voxel_config.distance_exposure_weight_enabled_);
+  node->get_parameter("lio.distance_exposure_weight_log", voxel_config.distance_exposure_weight_log_);
+  node->get_parameter("de_weight.model", voxel_config.de_weight_model_);
+  node->get_parameter("de_weight.eta", voxel_config.distance_exposure_high_weight_eta_);
+  node->get_parameter("de_weight.lambda", voxel_config.distance_exposure_decay_lambda_);
+  node->get_parameter("de_weight.alpha_h", voxel_config.de_weight_alpha_h_);
+  node->get_parameter("de_weight.w_min", voxel_config.de_weight_w_min_);
+  node->get_parameter("lio.distance_exposure_weight_log_interval", voxel_config.distance_exposure_weight_log_interval_);
+  node->get_parameter("lio.distance_exposure_high_weight_eta", voxel_config.distance_exposure_high_weight_eta_);
+  node->get_parameter("lio.distance_exposure_decay_lambda", voxel_config.distance_exposure_decay_lambda_);
+  node->get_parameter("lio.distance_exposure_weight_stats_csv", voxel_config.distance_exposure_weight_stats_csv_);
+  voxel_config.distance_exposure_weight_enabled_ =
+      voxel_config.distance_exposure_weight_enabled_ || paper_distance_exposure_weight_enabled;
+  if (paper_distance_exposure_weight_enabled)
+  {
+    voxel_config.distance_exposure_high_weight_eta_ = paper_distance_exposure_high_weight_eta;
+    voxel_config.distance_exposure_decay_lambda_ = paper_distance_exposure_decay_lambda;
+    node->set_parameter(rclcpp::Parameter("lio.distance_exposure_weight_enabled", true));
+    node->set_parameter(rclcpp::Parameter("lio.distance_exposure_high_weight_eta", voxel_config.distance_exposure_high_weight_eta_));
+    node->set_parameter(rclcpp::Parameter("lio.distance_exposure_decay_lambda", voxel_config.distance_exposure_decay_lambda_));
+  }
+  if (voxel_config.distance_exposure_weight_log_interval_ < 1)
+  {
+    voxel_config.distance_exposure_weight_log_interval_ = 1;
+  }
+  voxel_config.paper_mode_name_ = inferPaperModeName(paper_exposure_sliding_frame_enabled,
+                                                     paper_roi_undistortion_enabled,
+                                                     paper_distance_exposure_weight_enabled,
+                                                     paper_base_imu_deskew_enabled);
+	  RCLCPP_INFO(node->get_logger(),
+	              "DISTANCE_EXPOSURE_WEIGHT_ACTIVE: mode=%s config_enable_distance_exposure_weight=%d lio_distance_exposure_weight_enabled=%d eta=%.3f lambda=%.4f apply_target=R_inv",
+              voxel_config.paper_mode_name_.c_str(),
+              paper_distance_exposure_weight_enabled ? 1 : 0,
+              voxel_config.distance_exposure_weight_enabled_ ? 1 : 0,
+	              voxel_config.distance_exposure_high_weight_eta_,
+	              voxel_config.distance_exposure_decay_lambda_);
+	  if (voxel_config.distance_exposure_weight_enabled_ && voxel_config.de_weight_model_ == "h_scalar")
+	  {
+	    RCLCPP_INFO(node->get_logger(),
+	                "H_RESIDUAL_MODEL_ACTIVE model=h_scalar alpha_h=%.3f",
+	                voxel_config.de_weight_alpha_h_);
+	  }
   node->get_parameter("runtime.logging.feature_stats", voxel_config.log_feature_stats_);
   node->get_parameter("runtime.logging.feature_stats_interval", voxel_config.feature_stats_log_interval_);
   node->get_parameter("lio.layer_init_num", voxel_config.layer_init_num_);
@@ -432,8 +668,27 @@ void VoxelMapManager::StateEstimation(StatesGroup &state_propagat)
     for (size_t i = 0; i < feats_down_body_->size(); i++)
     {
       pointWithVar &pv = pv_list_[i];
-      pv.point_b << feats_down_body_->points[i].x, feats_down_body_->points[i].y, feats_down_body_->points[i].z;
+      const auto &feat = feats_down_body_->points[i];
+      pv.point_b << feat.x, feat.y, feat.z;
       pv.point_w << world_lidar->points[i].x, world_lidar->points[i].y, world_lidar->points[i].z;
+      pv.has_exposure_id = std::isfinite(feat.normal_z) && feat.normal_z > 0.5f && std::isfinite(feat.normal_x);
+      const int exposure_id = static_cast<int>(std::lround(feat.normal_x));
+      pv.exposure_id = static_cast<uint8_t>(std::max(0, std::min(255, exposure_id)));
+	      pv.range_m = (std::isfinite(feat.normal_y) && feat.normal_y > 0.0f) ? static_cast<double>(feat.normal_y) : pv.point_b.norm();
+	      pv.distance_exposure_weight = 1.0;
+	      if (i < feats_down_segment_ids_.size() &&
+	          i < feats_down_segment_id_valid_.size() &&
+	          feats_down_segment_id_valid_[i])
+	      {
+	        pv.segment_id = feats_down_segment_ids_[i];
+	        pv.has_segment_id = true;
+	      }
+	      else
+	      {
+	        pv.segment_id = 0;
+	        pv.has_segment_id = false;
+	      }
+	      pv.map_insert_allowed = true;
 
       M3D cov = body_cov_list_[i];
       M3D point_crossmat = cross_mat_list_[i];
@@ -497,6 +752,7 @@ void VoxelMapManager::StateEstimation(StatesGroup &state_propagat)
     VectorXd R_inv(effct_feat_num_);
     VectorXd meas_vec(effct_feat_num_);
     meas_vec.setZero();
+    DistanceExposureWeightStats de_weight_stats;
     for (int i = 0; i < effct_feat_num_; i++)
     {
       auto &ptpl = ptpl_list_[i];
@@ -532,7 +788,11 @@ void VoxelMapManager::StateEstimation(StatesGroup &state_propagat)
 
       double sigma_l = J_nq * ptpl_list_[i].plane_var_ * J_nq.transpose();
 
-      R_inv(i) = 1.0 / (0.001 + sigma_l + ptpl_list_[i].normal_.transpose() * var * ptpl_list_[i].normal_);
+      const double base_r_inv = 1.0 / (0.001 + sigma_l + ptpl_list_[i].normal_.transpose() * var * ptpl_list_[i].normal_);
+      const double de_weight = computeDistanceExposureWeight(ptpl, config_setting_);
+      ptpl.distance_exposure_weight_ = de_weight;
+      R_inv(i) = base_r_inv * de_weight;
+      updateDistanceExposureWeightStats(de_weight_stats, ptpl, de_weight);
       // R_inv(i) = 1.0 / (sigma_l + ptpl_list_[i].normal_.transpose() * var * ptpl_list_[i].normal_);
 
       /*** calculate the Measuremnt Jacobian matrix H ***/
@@ -541,6 +801,10 @@ void VoxelMapManager::StateEstimation(StatesGroup &state_propagat)
       Hsub_T_R_inv.col(i) << A[0] * R_inv(i), A[1] * R_inv(i), A[2] * R_inv(i), ptpl_list_[i].normal_[0] * R_inv(i),
           ptpl_list_[i].normal_[1] * R_inv(i), ptpl_list_[i].normal_[2] * R_inv(i);
       meas_vec(i) = -ptpl_list_[i].dis_to_plane_;
+    }
+    if (iterCount == 0)
+    {
+      emitDistanceExposureWeightStats(de_weight_stats, config_setting_, scan_count, current_frame_time_);
     }
     EKF_stop_flg = false;
     flg_EKF_converged = false;
@@ -848,7 +1112,13 @@ void VoxelMapManager::build_single_residual(pointWithVar &pv, const VoxelOctoTre
           single_ptpl.d_ = plane.d_;
           single_ptpl.layer_ = current_layer;
           single_ptpl.dis_to_plane_ = plane.normal_(0) * p_w(0) + plane.normal_(1) * p_w(1) + plane.normal_(2) * p_w(2) + plane.d_;
-        }
+	          single_ptpl.exposure_id_ = pv.exposure_id;
+	          single_ptpl.has_exposure_id_ = pv.has_exposure_id;
+	          single_ptpl.range_m_ = pv.range_m;
+	          single_ptpl.distance_exposure_weight_ = pv.distance_exposure_weight;
+	          single_ptpl.segment_id_ = pv.segment_id;
+	          single_ptpl.has_segment_id_ = pv.has_segment_id;
+	        }
         return;
       }
       else

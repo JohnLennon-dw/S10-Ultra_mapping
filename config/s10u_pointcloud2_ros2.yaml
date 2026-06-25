@@ -26,12 +26,12 @@
       camera_tf_child: "mrdvs_rgb"                           # 设备 TF 树中的子坐标系。
       camera_tf_timeout_sec: 0.5                             # 启动阶段超过该时间仍查不到 tf2，就回退到下面的 YAML Rcl/Pcl；运行中不会重复查 tf。
       # 注意：SDK 原始打印的 `ext_rgb_tof` 是反方向；这里必须使用 `/tf` 中实际发布的 `mrdvs_tof -> mrdvs_rgb`。
-      Rcl: [0.999990264, -0.002983616, -0.003248107,
-            0.002999573, 0.999983375, 0.004919054,
-            0.003233377, -0.004928749, 0.999982597]         # LiDAR(ToF) -> RGB 的固定旋转。
+      Rcl: [0.999996066, 0.001580339, -0.002326314,
+            -0.001573798, 0.999994814, 0.002810854,
+            0.002330744, -0.002807181, 0.999993324]         # LiDAR(ToF) -> RGB 的固定旋转。2026-06-24 用户更新。
       # 对应 `/tf` 中 `mrdvs_tof -> mrdvs_rgb` 的固定平移。单位米。
       # 旧的正平移 [0.000882930338, 0.016045370102, -0.002538172722] 实际对应的是反方向，不应直接用于 FAST-LIVO2。
-      Pcl: [-0.000843292782, -0.016035266357, 0.002614357303] # LiDAR(ToF) -> RGB 的固定平移（米）。
+      Pcl: [-0.000817686, -0.016701584, -0.001112351] # LiDAR(ToF) -> RGB 的固定平移（米）。2026-06-24 用户更新: T=[-0.8177, 16.7016, 1.1124]mm 取负。
 
     # 时间对齐。
     # 当你看到 `Data Cut`、图像明显超前/滞后、或者视觉慢性漂移时，优先调这里。
@@ -108,6 +108,7 @@
         roi_field: "roi_index"                              # ROI 索引字段名。S10 这类分块曝光设备建议保留，用于更稳的时序重建。
         row_field: "row_pos"                                # 点在图像中的行位置字段名。
         col_field: "col_pos"                                # 点在图像中的列位置字段名。
+        exposure_field: "exposure_id"                       # 双曝光 LiDAR 逐点曝光 ID 字段；M3/M4 的残差权重闭环依赖此字段。
         timestamp_unit: "us"                                # 点时间戳原始单位。当前 S10 驱动匹配 `us`。
         timestamp_scale_to_ms: 0.0                          # 强制覆盖到毫秒的倍率。保持 0 时自动按 `timestamp_unit` 换算。
         timestamp_is_relative: false                        # false：字段是绝对设备时间；true：字段本身已是帧内相对时间。
@@ -152,10 +153,24 @@
       max_average_residual: 0.08                           # LIO 平均残差上限（米）。高于该值时跳过本帧状态更新，避免明显错配写进状态和地图。
       occlusion_guard_min_bad_frames: 2                    # 遮挡保护触发阈值。连续多少帧“特征太少 / 残差太高”后，认为当前很可能被近场动态物体挡住。
       occlusion_guard_freeze_frames: 8                     # 遮挡保护冻结帧数。触发后连续冻结这么多帧的状态更新和地图写入，等待人或动态遮挡离开视场。
+      distance_exposure_weight_enabled: false               # M0/M1/M2 默认关闭；M3/M4 由 paper mode 或 diagnostic override 打开。
+      distance_exposure_weight_log: false                   # true 时打印并可写出 DE_WEIGHT_STATS，不改变算法逻辑。
+      distance_exposure_weight_log_interval: 1              # 每多少帧输出一次权重统计。
+      distance_exposure_high_weight_eta: 0.7                # 高曝光点权重系数。
+      distance_exposure_decay_lambda: 0.01                  # 距离衰减系数，distance_w=1/(1+lambda*r^2)。
+      distance_exposure_weight_stats_csv: ""                # 非空时将权重统计追加写入该 CSV。
       voxel_size: 0.5                                      # S10 稳定基线默认值，贴近 ROS1 参考配置。当前实测比 0.05 更不容易在长时间运行后失锁。
       max_layer: 2                                          # 八叉树层数。除非专项实验，否则建议保持 2。
       max_points_num: 50                                    # S10 稳定基线默认值，贴近 ROS1 参考配置。降低单体素负担，减少长跑时地图变重。
       layer_init_num: [5, 5, 5, 5, 5]                       # 各层初始化八叉树所需的最小点数。
+
+    # 交错式 segment 重组实验开关。
+    # 默认必须关闭；只有专项 M4_interleaved smoke test 才显式开启。
+    paper_interleaved_segment_frame: false
+    interleaved_debug_log: false
+    interleaved_map_first_appearance_only: true
+    interleaved_abort_on_timing_error: true
+    interleaved_abort_on_double_deskew: true
 
     # 局部地图滑窗。
     # 在短距离室内调试阶段，建议先关闭，等基线稳定后再考虑打开。

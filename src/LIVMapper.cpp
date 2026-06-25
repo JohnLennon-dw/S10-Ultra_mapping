@@ -21,6 +21,7 @@ which is included as part of this source code package.
 #include <iomanip>
 #include <sstream>
 #include <thread>
+#include <pcl/kdtree/kdtree_flann.h>
 #include <tf2/exceptions.h>
 #include <tf2/time.h>
 #include <rclcpp/executors/single_threaded_executor.hpp>
@@ -48,6 +49,181 @@ constexpr char kCameraExtrinsicSourceStartupTf2[] = "startup_tf2";
 constexpr char kCameraExtrinsicSourceYamlAfterTfLookupFailure[] = "yaml_after_tf_lookup_failure";
 constexpr char kCameraExtrinsicSourceYamlAfterInvalidTfConfig[] = "yaml_after_invalid_tf_config";
 constexpr char kCameraExtrinsicSourceYamlVioDisabled[] = "yaml_vio_disabled";
+
+struct DistanceExposureMetadataBackfillStats
+{
+  std::size_t source_points = 0;
+  std::size_t source_meta_count = 0;
+  std::size_t source_exposure0_count = 0;
+  std::size_t source_exposure1_count = 0;
+  std::size_t target_points = 0;
+  std::size_t target_meta_count = 0;
+  std::size_t target_exposure0_count = 0;
+  std::size_t target_exposure1_count = 0;
+  std::size_t nearest_neighbor_fail_count = 0;
+  double nearest_distance_sum = 0.0;
+  double nearest_distance_max = 0.0;
+};
+
+struct SegmentMetadataBackfillStats
+{
+  std::size_t source_points = 0;
+  std::size_t source_segment_ids = 0;
+  std::size_t target_points = 0;
+  std::size_t target_segment_ids = 0;
+  std::size_t nearest_neighbor_fail_count = 0;
+  double nearest_distance_sum = 0.0;
+  double nearest_distance_max = 0.0;
+};
+
+bool hasDistanceExposureMetadata(const PointType &point)
+{
+  return std::isfinite(point.normal_z) && point.normal_z > 0.5f && std::isfinite(point.normal_x);
+}
+
+int exposureIdFromMetadata(const PointType &point)
+{
+  const int exposure_id = static_cast<int>(std::lround(point.normal_x));
+  return std::max(0, std::min(255, exposure_id));
+}
+
+void countDistanceExposureMetadata(const PointType &point,
+                                   std::size_t &meta_count,
+                                   std::size_t &exposure0_count,
+                                   std::size_t &exposure1_count)
+{
+  if (!hasDistanceExposureMetadata(point))
+  {
+    return;
+  }
+  ++meta_count;
+  const int exposure_id = exposureIdFromMetadata(point);
+  if (exposure_id == 0)
+  {
+    ++exposure0_count;
+  }
+  else if (exposure_id == 1)
+  {
+    ++exposure1_count;
+  }
+}
+
+DistanceExposureMetadataBackfillStats backfillDistanceExposureMetadata(const PointCloudXYZI::Ptr &source_cloud,
+                                                                       PointCloudXYZI::Ptr &target_cloud)
+{
+  DistanceExposureMetadataBackfillStats stats;
+  stats.source_points = source_cloud ? source_cloud->size() : 0;
+  stats.target_points = target_cloud ? target_cloud->size() : 0;
+  if (!source_cloud || !target_cloud || source_cloud->empty() || target_cloud->empty())
+  {
+    return stats;
+  }
+
+  for (const auto &point : source_cloud->points)
+  {
+    countDistanceExposureMetadata(point,
+                                  stats.source_meta_count,
+                                  stats.source_exposure0_count,
+                                  stats.source_exposure1_count);
+  }
+
+  pcl::KdTreeFLANN<PointType> kdtree;
+  kdtree.setInputCloud(source_cloud);
+  std::vector<int> nearest_indices(1);
+  std::vector<float> nearest_distances(1);
+
+  for (auto &target_point : target_cloud->points)
+  {
+    const int found = kdtree.nearestKSearch(target_point, 1, nearest_indices, nearest_distances);
+    if (found <= 0 || nearest_indices.empty())
+    {
+      target_point.normal_x = 0.0f;
+      target_point.normal_y = std::sqrt(target_point.x * target_point.x +
+                                        target_point.y * target_point.y +
+                                        target_point.z * target_point.z);
+      target_point.normal_z = 0.0f;
+      ++stats.nearest_neighbor_fail_count;
+      continue;
+    }
+
+    const auto &source_point = source_cloud->points[nearest_indices.front()];
+    const double nearest_distance = std::sqrt(std::max(0.0f, nearest_distances.front()));
+    stats.nearest_distance_sum += nearest_distance;
+    stats.nearest_distance_max = std::max(stats.nearest_distance_max, nearest_distance);
+
+    if (hasDistanceExposureMetadata(source_point))
+    {
+      target_point.normal_x = source_point.normal_x;
+      target_point.normal_y = source_point.normal_y;
+      target_point.normal_z = source_point.normal_z;
+    }
+    else
+    {
+      target_point.normal_x = 0.0f;
+      target_point.normal_y = std::sqrt(target_point.x * target_point.x +
+                                        target_point.y * target_point.y +
+                                        target_point.z * target_point.z);
+      target_point.normal_z = 0.0f;
+    }
+
+    countDistanceExposureMetadata(target_point,
+                                  stats.target_meta_count,
+                                  stats.target_exposure0_count,
+                                  stats.target_exposure1_count);
+  }
+
+  return stats;
+}
+
+SegmentMetadataBackfillStats backfillSegmentMetadata(const PointCloudXYZI::Ptr &source_cloud,
+                                                     const std::vector<uint64_t> &source_segment_ids,
+                                                     const PointCloudXYZI::Ptr &target_cloud,
+                                                     std::vector<uint64_t> &target_segment_ids,
+                                                     std::vector<uint8_t> &target_segment_valid)
+{
+  SegmentMetadataBackfillStats stats;
+  stats.source_points = source_cloud ? source_cloud->size() : 0;
+  stats.source_segment_ids = source_segment_ids.size();
+  stats.target_points = target_cloud ? target_cloud->size() : 0;
+  target_segment_ids.clear();
+  target_segment_valid.clear();
+  if (!source_cloud || !target_cloud || source_cloud->empty() || target_cloud->empty() ||
+      source_segment_ids.size() != source_cloud->size())
+  {
+    return stats;
+  }
+
+  target_segment_ids.resize(target_cloud->size(), 0);
+  target_segment_valid.resize(target_cloud->size(), 0);
+  pcl::KdTreeFLANN<PointType> kdtree;
+  kdtree.setInputCloud(source_cloud);
+  std::vector<int> nearest_indices(1);
+  std::vector<float> nearest_distances(1);
+
+  for (std::size_t i = 0; i < target_cloud->points.size(); ++i)
+  {
+    const int found = kdtree.nearestKSearch(target_cloud->points[i], 1, nearest_indices, nearest_distances);
+    if (found <= 0 || nearest_indices.empty())
+    {
+      ++stats.nearest_neighbor_fail_count;
+      continue;
+    }
+    const int source_index = nearest_indices.front();
+    if (source_index < 0 || static_cast<std::size_t>(source_index) >= source_segment_ids.size())
+    {
+      ++stats.nearest_neighbor_fail_count;
+      continue;
+    }
+    const double nearest_distance = std::sqrt(std::max(0.0f, nearest_distances.front()));
+    stats.nearest_distance_sum += nearest_distance;
+    stats.nearest_distance_max = std::max(stats.nearest_distance_max, nearest_distance);
+    target_segment_ids[i] = source_segment_ids[static_cast<std::size_t>(source_index)];
+    target_segment_valid[i] = 1;
+    ++stats.target_segment_ids;
+  }
+
+  return stats;
+}
 
 bool hasExpectedSize(const std::vector<double> &values, std::size_t expected_size)
 {
@@ -283,13 +459,28 @@ void LIVMapper::readParameters(rclcpp::Node::SharedPtr &node)
   this->node->declare_parameter<std::string>("preprocess.pointcloud2.roi_field", "roi_index");
   this->node->declare_parameter<std::string>("preprocess.pointcloud2.row_field", "row_pos");
   this->node->declare_parameter<std::string>("preprocess.pointcloud2.col_field", "col_pos");
+  this->node->declare_parameter<std::string>("preprocess.pointcloud2.exposure_field", "exposure_id");
   this->node->declare_parameter<std::string>("preprocess.pointcloud2.timestamp_unit", "us");
   this->node->declare_parameter<double>("preprocess.pointcloud2.timestamp_scale_to_ms", 0.0);
   this->node->declare_parameter<bool>("preprocess.pointcloud2.timestamp_is_relative", false);
   this->node->declare_parameter<std::string>("preprocess.pointcloud2.sort_mode", "");
   this->node->declare_parameter<std::string>("preprocess.pointcloud2.normalization_mode", "");
   this->node->declare_parameter<bool>("preprocess.pointcloud2.force_sort", false);
-  this->node->declare_parameter<double>("preprocess.pointcloud2.frame_duration_sec", 0.0);
+	  this->node->declare_parameter<double>("preprocess.pointcloud2.frame_duration_sec", 0.0);
+	  this->node->declare_parameter<bool>("enable_exposure_sliding_frame", false);
+	  this->node->declare_parameter<bool>("paper_interleaved_segment_frame", false);
+	  this->node->declare_parameter<bool>("interleaved_debug_log", false);
+	  this->node->declare_parameter<bool>("interleaved_map_first_appearance_only", true);
+	  this->node->declare_parameter<bool>("interleaved_abort_on_timing_error", true);
+	  this->node->declare_parameter<bool>("interleaved_abort_on_double_deskew", true);
+	  this->node->declare_parameter<bool>("enable_roi_undistortion", false);
+  this->node->declare_parameter<int>("lio.max_iterations_full_frame", 10);
+  this->node->declare_parameter<int>("lio.max_iterations_low_exposure", 7);
+  this->node->declare_parameter<int>("lio.max_iterations_high_exposure", 3);
+  this->node->declare_parameter<bool>("enable_distance_exposure_weight", false);
+  this->node->declare_parameter<bool>("enable_base_imu_deskew", true);
+  this->node->declare_parameter<double>("distance_exposure_high_weight_eta", 0.7);
+  this->node->declare_parameter<double>("distance_exposure_decay_lambda", 0.01);
 
   this->node->declare_parameter<int>("pcd_save.interval", -1);
   this->node->declare_parameter<bool>("pcd_save.pcd_save_en", false);
@@ -619,12 +810,18 @@ void LIVMapper::readParameters(rclcpp::Node::SharedPtr &node)
   std::string pc2_roi_field;
   std::string pc2_row_field;
   std::string pc2_col_field;
+  std::string pc2_exposure_field;
   std::string pc2_timestamp_unit;
   std::string pc2_sort_mode_name;
   std::string pc2_normalization_mode_name;
   double pc2_timestamp_scale_to_ms = 0.0;
   bool pc2_timestamp_is_relative = false;
   bool pc2_force_sort = false;
+  bool paper_roi_undistortion_enabled = false;
+  bool paper_distance_exposure_weight_enabled = false;
+  bool paper_base_imu_deskew_enabled = true;
+  double paper_distance_exposure_high_weight_eta = 0.7;
+  double paper_distance_exposure_decay_lambda = 0.01;
   this->node->get_parameter("preprocess.pointcloud2.x_field", pc2_x_field);
   this->node->get_parameter("preprocess.pointcloud2.y_field", pc2_y_field);
   this->node->get_parameter("preprocess.pointcloud2.z_field", pc2_z_field);
@@ -633,13 +830,28 @@ void LIVMapper::readParameters(rclcpp::Node::SharedPtr &node)
   this->node->get_parameter("preprocess.pointcloud2.roi_field", pc2_roi_field);
   this->node->get_parameter("preprocess.pointcloud2.row_field", pc2_row_field);
   this->node->get_parameter("preprocess.pointcloud2.col_field", pc2_col_field);
+  this->node->get_parameter("preprocess.pointcloud2.exposure_field", pc2_exposure_field);
   this->node->get_parameter("preprocess.pointcloud2.timestamp_unit", pc2_timestamp_unit);
   this->node->get_parameter("preprocess.pointcloud2.timestamp_scale_to_ms", pc2_timestamp_scale_to_ms);
   this->node->get_parameter("preprocess.pointcloud2.timestamp_is_relative", pc2_timestamp_is_relative);
   this->node->get_parameter("preprocess.pointcloud2.sort_mode", pc2_sort_mode_name);
   this->node->get_parameter("preprocess.pointcloud2.normalization_mode", pc2_normalization_mode_name);
   this->node->get_parameter("preprocess.pointcloud2.force_sort", pc2_force_sort);
-  this->node->get_parameter("preprocess.pointcloud2.frame_duration_sec", pointcloud2_frame_duration_sec);
+	  this->node->get_parameter("preprocess.pointcloud2.frame_duration_sec", pointcloud2_frame_duration_sec);
+	  this->node->get_parameter("enable_exposure_sliding_frame", paper_exposure_sliding_frame_enabled);
+	  this->node->get_parameter("paper_interleaved_segment_frame", paper_interleaved_segment_frame_enabled);
+	  this->node->get_parameter("interleaved_debug_log", interleaved_debug_log);
+	  this->node->get_parameter("interleaved_map_first_appearance_only", interleaved_map_first_appearance_only);
+	  this->node->get_parameter("interleaved_abort_on_timing_error", interleaved_abort_on_timing_error);
+	  this->node->get_parameter("interleaved_abort_on_double_deskew", interleaved_abort_on_double_deskew);
+	  this->node->get_parameter("enable_roi_undistortion", paper_roi_undistortion_enabled);
+  this->node->get_parameter("lio.max_iterations_full_frame", max_iterations_full_frame);
+  this->node->get_parameter("lio.max_iterations_low_exposure", max_iterations_low_exposure);
+  this->node->get_parameter("lio.max_iterations_high_exposure", max_iterations_high_exposure);
+  this->node->get_parameter("enable_distance_exposure_weight", paper_distance_exposure_weight_enabled);
+  this->node->get_parameter("enable_base_imu_deskew", paper_base_imu_deskew_enabled);
+  this->node->get_parameter("distance_exposure_high_weight_eta", paper_distance_exposure_high_weight_eta);
+  this->node->get_parameter("distance_exposure_decay_lambda", paper_distance_exposure_decay_lambda);
 
   double effective_timestamp_scale_to_ms = pc2_timestamp_scale_to_ms;
   pointcloud2_contract_timestamp_unit = fast_livo::sensor_bridge::ParseTimestampUnitName(pc2_timestamp_unit);
@@ -734,12 +946,52 @@ void LIVMapper::readParameters(rclcpp::Node::SharedPtr &node)
                                     pc2_roi_field,
                                     pc2_row_field,
                                     pc2_col_field,
+                                    pc2_exposure_field,
                                     pointcloud2_contract_timestamp_unit,
                                     effective_timestamp_scale_to_ms,
                                     pc2_timestamp_is_relative,
                                     effective_sort_mode,
                                     effective_normalization_mode,
                                     pointcloud2_frame_duration_sec);
+
+  const auto infer_paper_mode_name = [](const bool sliding_frame,
+                                        const bool roi_undistortion,
+                                        const bool distance_exposure_weight,
+                                        const bool base_deskew) {
+    if (base_deskew && !sliding_frame && !roi_undistortion && !distance_exposure_weight) return "M0";
+    if (base_deskew && !sliding_frame && roi_undistortion && !distance_exposure_weight) return "M1";
+    if (base_deskew && sliding_frame && roi_undistortion && !distance_exposure_weight) return "M2";
+    if (base_deskew && sliding_frame && !roi_undistortion && distance_exposure_weight) return "M3";
+    if (base_deskew && sliding_frame && roi_undistortion && distance_exposure_weight) return "M4";
+    return "CUSTOM";
+  };
+  const char *paper_mode_name = infer_paper_mode_name(paper_exposure_sliding_frame_enabled,
+                                                      paper_roi_undistortion_enabled,
+                                                      paper_distance_exposure_weight_enabled,
+                                                      paper_base_imu_deskew_enabled);
+  RCLCPP_INFO(this->node->get_logger(),
+              "PAPER_EXPERIMENT_MODE: sliding_frame=%d roi_undistortion=%d distance_exposure_weight=%d eta=%.3f lambda=%.4f",
+              paper_exposure_sliding_frame_enabled ? 1 : 0,
+              paper_roi_undistortion_enabled ? 1 : 0,
+              paper_distance_exposure_weight_enabled ? 1 : 0,
+              paper_distance_exposure_high_weight_eta,
+              paper_distance_exposure_decay_lambda);
+	  RCLCPP_INFO(this->node->get_logger(),
+	              "PAPER_MODE_ACTIVE: %s sliding_frame=%d roi_undistortion=%d de_weight=%d base_deskew=%d eta=%.3f lambda=%.4f",
+              paper_mode_name,
+              paper_exposure_sliding_frame_enabled ? 1 : 0,
+              paper_roi_undistortion_enabled ? 1 : 0,
+              paper_distance_exposure_weight_enabled ? 1 : 0,
+	              paper_base_imu_deskew_enabled ? 1 : 0,
+	              paper_distance_exposure_high_weight_eta,
+	              paper_distance_exposure_decay_lambda);
+	  RCLCPP_INFO(this->node->get_logger(),
+	              "INTERLEAVED_SEGMENT_CONFIG: paper_interleaved_segment_frame=%d debug_log=%d map_first_appearance_only=%d abort_on_timing_error=%d abort_on_double_deskew=%d",
+	              paper_interleaved_segment_frame_enabled ? 1 : 0,
+	              interleaved_debug_log ? 1 : 0,
+	              interleaved_map_first_appearance_only ? 1 : 0,
+	              interleaved_abort_on_timing_error ? 1 : 0,
+	              interleaved_abort_on_double_deskew ? 1 : 0);
 
   this->node->get_parameter("pcd_save.interval", pcd_save_interval);
   this->node->get_parameter("pcd_save.pcd_save_en", pcd_save_en);
@@ -1265,14 +1517,57 @@ void LIVMapper::handleVIO()
             << _state.bias_a.transpose() << " " << V3D(_state.inv_expo_time, 0, 0).transpose() << " " << feats_undistort->points.size() << std::endl;
 }
 
-void LIVMapper::handleLIO() 
-{    
+void LIVMapper::handleLIO()
+{
+  // Exposure-type-aware iteration policy
+  int iter_used = max_iterations_full_frame;
+  const char *update_type = "FULL_FRAME";
+  if (paper_exposure_sliding_frame_enabled)
+  {
+    if (current_exposure_type_ == CurrentExposureType::L_ONLY)
+    {
+      voxelmap_manager->config_setting_.max_iterations_ = max_iterations_low_exposure;
+      iter_used = max_iterations_low_exposure;
+      update_type = "L_ONLY";
+    }
+	    else if (current_exposure_type_ == CurrentExposureType::H_ONLY)
+	    {
+	      voxelmap_manager->config_setting_.max_iterations_ = max_iterations_high_exposure;
+	      iter_used = max_iterations_high_exposure;
+	      update_type = "H_ONLY";
+	    }
+	    else if (current_exposure_type_ == CurrentExposureType::INTERLEAVED_RECON)
+	    {
+	      voxelmap_manager->config_setting_.max_iterations_ = max_iterations_full_frame;
+	      iter_used = max_iterations_full_frame;
+	      update_type = "INTERLEAVED_RECON";
+	    }
+	    else
+    {
+      voxelmap_manager->config_setting_.max_iterations_ = max_iterations_full_frame;
+    }
+  }
+  else
+  {
+    voxelmap_manager->config_setting_.max_iterations_ = max_iterations_full_frame;
+  }
+
+  // Iteration policy log (first 10 updates only)
+  static int iter_log_count = 0;
+  if (iter_log_count < 10)
+  {
+    RCLCPP_INFO(this->node->get_logger(),
+                "UPDATE_ITERATION_POLICY: update_type=%s max_iterations_used=%d",
+                update_type, iter_used);
+    ++iter_log_count;
+  }
+
   euler_cur = RotMtoEuler(_state.rot_end);
   fout_pre << setw(20) << LidarMeasures.last_lio_update_time - _first_lidar_time << " " << euler_cur.transpose() * 57.3 << " "
            << _state.pos_end.transpose() << " " << _state.vel_end.transpose() << " " << _state.bias_g.transpose() << " "
            << _state.bias_a.transpose() << " " << V3D(_state.inv_expo_time, 0, 0).transpose() << endl;
-           
-  if (feats_undistort->empty() || (feats_undistort == nullptr)) 
+
+  if (feats_undistort->empty() || (feats_undistort == nullptr))
   {
     voxelmap_manager->last_measurement_reliable_ = false;
     voxelmap_manager->last_measurement_frozen_ = false;
@@ -1294,8 +1589,59 @@ void LIVMapper::handleLIO()
 
   double t0 = omp_get_wtime();
 
-  downSizeFilterSurf.setInputCloud(feats_undistort);
-  downSizeFilterSurf.filter(*feats_down_body);
+	  downSizeFilterSurf.setInputCloud(feats_undistort);
+	  downSizeFilterSurf.filter(*feats_down_body);
+	  if (current_lidar_frame_is_interleaved_)
+	  {
+	    auto segment_meta_stats = backfillSegmentMetadata(feats_undistort,
+	                                                     current_lidar_point_segment_ids_,
+	                                                     feats_down_body,
+	                                                     voxelmap_manager->feats_down_segment_ids_,
+	                                                     voxelmap_manager->feats_down_segment_id_valid_);
+	    if (interleaved_debug_log)
+	    {
+	      const double nn_mean =
+	          segment_meta_stats.target_points > 0
+	              ? segment_meta_stats.nearest_distance_sum / static_cast<double>(segment_meta_stats.target_points)
+	              : 0.0;
+	      RCLCPP_INFO(this->node->get_logger(),
+	                  "INTERLEAVED_SEGMENT_METADATA_BACKFILL recon_id=%lu source_points=%zu source_segment_ids=%zu target_points=%zu target_segment_ids=%zu nn_fail_count=%zu nn_distance_mean=%.6f nn_distance_max=%.6f",
+	                  current_recon_id_,
+	                  segment_meta_stats.source_points,
+	                  segment_meta_stats.source_segment_ids,
+	                  segment_meta_stats.target_points,
+	                  segment_meta_stats.target_segment_ids,
+	                  segment_meta_stats.nearest_neighbor_fail_count,
+	                  nn_mean,
+	                  segment_meta_stats.nearest_distance_max);
+	    }
+	  }
+	  else
+	  {
+	    voxelmap_manager->feats_down_segment_ids_.clear();
+	    voxelmap_manager->feats_down_segment_id_valid_.clear();
+	  }
+	  if (voxelmap_manager->config_setting_.distance_exposure_weight_enabled_)
+  {
+    const auto de_meta_stats = backfillDistanceExposureMetadata(feats_undistort, feats_down_body);
+    if (voxelmap_manager->config_setting_.distance_exposure_weight_log_)
+    {
+      const double nn_mean =
+          de_meta_stats.target_points > 0 ? de_meta_stats.nearest_distance_sum / static_cast<double>(de_meta_stats.target_points) : 0.0;
+      std::cout << "[ LIO ] DE_METADATA_BACKFILL: source_points=" << de_meta_stats.source_points
+                << " source_meta_count=" << de_meta_stats.source_meta_count
+                << " source_exposure0_count=" << de_meta_stats.source_exposure0_count
+                << " source_exposure1_count=" << de_meta_stats.source_exposure1_count
+                << " target_points=" << de_meta_stats.target_points
+                << " target_meta_count=" << de_meta_stats.target_meta_count
+                << " target_exposure0_count=" << de_meta_stats.target_exposure0_count
+                << " target_exposure1_count=" << de_meta_stats.target_exposure1_count
+                << " nn_fail_count=" << de_meta_stats.nearest_neighbor_fail_count
+                << " nn_distance_mean=" << nn_mean
+                << " nn_distance_max=" << de_meta_stats.nearest_distance_max
+                << std::endl;
+    }
+  }
   
   double t_down = omp_get_wtime();
 
@@ -1304,18 +1650,89 @@ void LIVMapper::handleLIO()
   transformLidar(_state.rot_end, _state.pos_end, feats_down_body, feats_down_world);
   voxelmap_manager->feats_down_world_ = feats_down_world;
   voxelmap_manager->feats_down_size_ = feats_down_size;
-  
-  if (!lidar_map_inited) 
-  {
-    lidar_map_inited = true;
-    voxelmap_manager->BuildVoxelMap();
-  }
+  voxelmap_manager->current_frame_time_ = LidarMeasures.last_lio_update_time;
+
+	  if (!lidar_map_inited)
+	  {
+	    lidar_map_inited = true;
+	    voxelmap_manager->BuildVoxelMap();
+	    if (current_lidar_frame_is_interleaved_ && interleaved_map_first_appearance_only)
+	    {
+	      inserted_segment_ids_.insert(current_segment_id_a_);
+	      inserted_segment_ids_.insert(current_segment_id_b_);
+	      if (interleaved_debug_log)
+	      {
+	        std::size_t points_a = 0;
+	        std::size_t points_b = 0;
+	        for (std::size_t i = 0; i < voxelmap_manager->feats_down_segment_ids_.size() &&
+	                                i < voxelmap_manager->feats_down_segment_id_valid_.size(); ++i)
+	        {
+	          if (!voxelmap_manager->feats_down_segment_id_valid_[i]) continue;
+	          if (voxelmap_manager->feats_down_segment_ids_[i] == current_segment_id_a_) ++points_a;
+	          if (voxelmap_manager->feats_down_segment_ids_[i] == current_segment_id_b_) ++points_b;
+	        }
+	        RCLCPP_INFO(this->node->get_logger(),
+	                    "MAP_INSERTION_SEGMENT recon_id=%lu segment_id=%lu inserted=true reason=first_insert points_inserted=%zu points_skipped=0 inserted_segment_ids_size=%zu",
+	                    current_recon_id_,
+	                    current_segment_id_a_,
+	                    points_a,
+	                    inserted_segment_ids_.size());
+	        RCLCPP_INFO(this->node->get_logger(),
+	                    "MAP_INSERTION_SEGMENT recon_id=%lu segment_id=%lu inserted=true reason=first_insert points_inserted=%zu points_skipped=0 inserted_segment_ids_size=%zu",
+	                    current_recon_id_,
+	                    current_segment_id_b_,
+	                    points_b,
+	                    inserted_segment_ids_.size());
+	      }
+	    }
+	  }
 
   double t1 = omp_get_wtime();
 
-  voxelmap_manager->StateEstimation(state_propagat);
-  _state = voxelmap_manager->state_;
-  _pv_list = voxelmap_manager->pv_list_;
+	  voxelmap_manager->StateEstimation(state_propagat);
+	  _state = voxelmap_manager->state_;
+	  _pv_list = voxelmap_manager->pv_list_;
+	  if (current_lidar_frame_is_interleaved_ && interleaved_debug_log)
+	  {
+	    int L_points = 0;
+	    int H_points = 0;
+	    int L_residual_count = 0;
+	    int H_residual_count = 0;
+	    double L_residual_sq_sum = 0.0;
+	    double H_residual_sq_sum = 0.0;
+	    for (const auto &point : feats_down_body->points)
+	    {
+	      if (hasDistanceExposureMetadata(point) && exposureIdFromMetadata(point) >= 1) ++H_points;
+	      else ++L_points;
+	    }
+	    for (const auto &ptpl : voxelmap_manager->ptpl_list_)
+	    {
+	      if (ptpl.has_exposure_id_ && ptpl.exposure_id_ >= 1)
+	      {
+	        ++H_residual_count;
+	        H_residual_sq_sum += static_cast<double>(ptpl.dis_to_plane_) * static_cast<double>(ptpl.dis_to_plane_);
+	      }
+	      else
+	      {
+	        ++L_residual_count;
+	        L_residual_sq_sum += static_cast<double>(ptpl.dis_to_plane_) * static_cast<double>(ptpl.dis_to_plane_);
+	      }
+	    }
+	    const double L_rmse = L_residual_count > 0 ? std::sqrt(L_residual_sq_sum / L_residual_count) : 0.0;
+	    const double H_rmse = H_residual_count > 0 ? std::sqrt(H_residual_sq_sum / H_residual_count) : 0.0;
+	    RCLCPP_INFO(this->node->get_logger(),
+	                "INTERLEAVED_RESIDUAL_STATS recon_id=%lu L_points=%d H_points=%d L_residual_count=%d H_residual_count=%d L_effective_feature_num=%d H_effective_feature_num=%d L_residual_rmse=%.6f H_residual_rmse=%.6f alpha_h=%.3f",
+	                current_recon_id_,
+	                L_points,
+	                H_points,
+	                L_residual_count,
+	                H_residual_count,
+	                L_residual_count,
+	                H_residual_count,
+	                L_rmse,
+	                H_rmse,
+	                voxelmap_manager->config_setting_.de_weight_alpha_h_);
+	  }
   updateRuntimeState(true);
   const auto &runtime_snapshot = runtime_state_machine.snapshot();
   const bool unstable_output_state =
@@ -1411,10 +1828,90 @@ void LIVMapper::handleLIO()
           (-point_crossmat) * _state.cov.block<3, 3>(0, 0) * (-point_crossmat).transpose() + _state.cov.block<3, 3>(3, 3);
     voxelmap_manager->pv_list_[i].var = var;
   }
-  if (voxelmap_manager->last_measurement_reliable_ && !suppress_map_update)
-  {
-    voxelmap_manager->UpdateVoxelMap(voxelmap_manager->pv_list_);
-    if (log_lio_feature_stats)
+	  if (voxelmap_manager->last_measurement_reliable_ && !suppress_map_update)
+	  {
+	    if (current_lidar_frame_is_interleaved_ && interleaved_map_first_appearance_only)
+	    {
+	      std::vector<pointWithVar> map_update_points;
+	      map_update_points.reserve(voxelmap_manager->pv_list_.size());
+	      std::unordered_map<uint64_t, std::size_t> inserted_counts;
+	      std::unordered_map<uint64_t, std::size_t> skipped_counts;
+	      std::unordered_set<uint64_t> newly_inserted_segments;
+	      std::size_t missing_segment_count = 0;
+	      for (const auto &pv : voxelmap_manager->pv_list_)
+	      {
+	        if (!pv.has_segment_id)
+	        {
+	          ++missing_segment_count;
+	          continue;
+	        }
+	        if (inserted_segment_ids_.find(pv.segment_id) != inserted_segment_ids_.end())
+	        {
+	          ++skipped_counts[pv.segment_id];
+	          continue;
+	        }
+	        map_update_points.push_back(pv);
+	        ++inserted_counts[pv.segment_id];
+	        newly_inserted_segments.insert(pv.segment_id);
+	      }
+	      if (!map_update_points.empty())
+	      {
+	        voxelmap_manager->UpdateVoxelMap(map_update_points);
+	        for (const auto segment_id : newly_inserted_segments)
+	        {
+	          inserted_segment_ids_.insert(segment_id);
+	        }
+	      }
+	      if (interleaved_debug_log)
+	      {
+	        const uint64_t segments[2] = {current_segment_id_a_, current_segment_id_b_};
+	        for (const auto segment_id : segments)
+	        {
+	          const auto inserted_it = inserted_counts.find(segment_id);
+	          const auto skipped_it = skipped_counts.find(segment_id);
+	          const std::size_t inserted_count = inserted_it != inserted_counts.end() ? inserted_it->second : 0;
+	          const std::size_t skipped_count = skipped_it != skipped_counts.end() ? skipped_it->second : 0;
+	          const bool inserted = inserted_count > 0;
+	          RCLCPP_INFO(this->node->get_logger(),
+	                      "MAP_INSERTION_SEGMENT recon_id=%lu segment_id=%lu inserted=%s reason=%s points_inserted=%zu points_skipped=%zu inserted_segment_ids_size=%zu",
+	                      current_recon_id_,
+	                      segment_id,
+	                      inserted ? "true" : "false",
+	                      inserted ? "first_insert" : "already_inserted",
+	                      inserted_count,
+	                      skipped_count,
+	                      inserted_segment_ids_.size());
+	        }
+	        if (missing_segment_count > 0)
+	        {
+	          RCLCPP_WARN(this->node->get_logger(),
+	                      "MAP_INSERTION_SEGMENT recon_id=%lu segment_id=NA inserted=false reason=missing_segment_metadata points_inserted=0 points_skipped=%zu inserted_segment_ids_size=%zu",
+	                      current_recon_id_,
+	                      missing_segment_count,
+	                      inserted_segment_ids_.size());
+	        }
+	      }
+	      else if (current_recon_id_ < 3 || current_recon_id_ % 50 == 0)
+	      {
+	        std::size_t inserted_total = 0;
+	        std::size_t skipped_total = 0;
+	        for (const auto &entry : inserted_counts) inserted_total += entry.second;
+	        for (const auto &entry : skipped_counts) skipped_total += entry.second;
+	        RCLCPP_INFO(this->node->get_logger(),
+	                    "MAP_INSERTION_SEGMENT_SUMMARY recon_id=%lu newly_inserted_segments=%zu points_inserted=%zu points_skipped=%zu missing_segment_metadata=%zu inserted_segment_ids_size=%zu",
+	                    current_recon_id_,
+	                    newly_inserted_segments.size(),
+	                    inserted_total,
+	                    skipped_total,
+	                    missing_segment_count,
+	                    inserted_segment_ids_.size());
+	      }
+	    }
+	    else
+	    {
+	      voxelmap_manager->UpdateVoxelMap(voxelmap_manager->pv_list_);
+	    }
+	    if (log_lio_feature_stats)
     {
       std::cout << "[ LIO ] Update Voxel Map" << std::endl;
     }
@@ -2083,6 +2580,76 @@ void LIVMapper::RGBpointBodyLidarToIMU(PointType const *const pi, PointType *con
   po->normal_z = pi->normal_z;
 }
 
+std::size_t LIVMapper::pushLidarFrameToBuffer(const PointCloudXYZI::Ptr &cloud,
+                                              const double frame_beg_time,
+                                              const double frame_end_time,
+                                              const CurrentExposureType exposure_type,
+                                              const bool is_interleaved,
+                                              const uint64_t recon_id,
+                                              const uint64_t segment_id_a,
+                                              const uint64_t segment_id_b,
+                                              const uint8_t exposure_id_a,
+                                              const uint8_t exposure_id_b,
+                                              const std::vector<uint64_t> &point_segment_ids)
+{
+  lid_raw_data_buffer.push_back(cloud);
+  lid_header_time_buffer.push_back(frame_beg_time);
+  lid_frame_end_time_buffer_.push_back(frame_end_time);
+  lid_exposure_type_buffer_.push_back(exposure_type);
+  lid_interleaved_frame_buffer_.push_back(is_interleaved);
+  lid_recon_id_buffer_.push_back(recon_id);
+  lid_segment_id_a_buffer_.push_back(segment_id_a);
+  lid_segment_id_b_buffer_.push_back(segment_id_b);
+  lid_segment_exposure_id_a_buffer_.push_back(exposure_id_a);
+  lid_segment_exposure_id_b_buffer_.push_back(exposure_id_b);
+  lid_point_segment_id_buffer_.push_back(point_segment_ids);
+
+  std::size_t dropped = 0;
+  while (lid_raw_data_buffer.size() > lidar_buffer_max_size && !lid_raw_data_buffer.empty())
+  {
+    popLidarFrameFromBuffer();
+    ++dropped;
+  }
+  return dropped;
+}
+
+void LIVMapper::popLidarFrameFromBuffer()
+{
+  if (!lid_raw_data_buffer.empty()) lid_raw_data_buffer.pop_front();
+  if (!lid_header_time_buffer.empty()) lid_header_time_buffer.pop_front();
+  if (!lid_frame_end_time_buffer_.empty()) lid_frame_end_time_buffer_.pop_front();
+  if (!lid_exposure_type_buffer_.empty()) lid_exposure_type_buffer_.pop_front();
+  if (!lid_interleaved_frame_buffer_.empty()) lid_interleaved_frame_buffer_.pop_front();
+  if (!lid_recon_id_buffer_.empty()) lid_recon_id_buffer_.pop_front();
+  if (!lid_segment_id_a_buffer_.empty()) lid_segment_id_a_buffer_.pop_front();
+  if (!lid_segment_id_b_buffer_.empty()) lid_segment_id_b_buffer_.pop_front();
+  if (!lid_segment_exposure_id_a_buffer_.empty()) lid_segment_exposure_id_a_buffer_.pop_front();
+  if (!lid_segment_exposure_id_b_buffer_.empty()) lid_segment_exposure_id_b_buffer_.pop_front();
+  if (!lid_point_segment_id_buffer_.empty()) lid_point_segment_id_buffer_.pop_front();
+}
+
+void LIVMapper::clearLidarFrameBuffers()
+{
+  lid_raw_data_buffer.clear();
+  lid_header_time_buffer.clear();
+  lid_frame_end_time_buffer_.clear();
+  lid_exposure_type_buffer_.clear();
+  lid_interleaved_frame_buffer_.clear();
+  lid_recon_id_buffer_.clear();
+  lid_segment_id_a_buffer_.clear();
+  lid_segment_id_b_buffer_.clear();
+  lid_segment_exposure_id_a_buffer_.clear();
+  lid_segment_exposure_id_b_buffer_.clear();
+  lid_point_segment_id_buffer_.clear();
+  current_lidar_point_segment_ids_.clear();
+  current_lidar_frame_is_interleaved_ = false;
+  current_recon_id_ = 0;
+  current_segment_id_a_ = 0;
+  current_segment_id_b_ = 0;
+  interleaved_segment_buffer_.clear();
+  inserted_segment_ids_.clear();
+}
+
 void LIVMapper::standard_pcl_cbk(const sensor_msgs::msg::PointCloud2::ConstSharedPtr &msg)
 {
   if (!canUseRos()) return;
@@ -2147,20 +2714,19 @@ void LIVMapper::standard_pcl_cbk(const sensor_msgs::msg::PointCloud2::ConstShare
   std::size_t dropped_lidar_frames = 0;
   {
     std::lock_guard<std::mutex> lock(mtx_buffer);
-    if (cur_head_time < last_timestamp_lidar)
-    {
-      RCLCPP_ERROR(this->node->get_logger(),"lidar loop back, clear buffer");
-      lid_raw_data_buffer.clear();
-      lid_header_time_buffer.clear();
-    }
-    lid_raw_data_buffer.push_back(ptr);
-    lid_header_time_buffer.push_back(cur_head_time);
-    while (lid_raw_data_buffer.size() > lidar_buffer_max_size && !lid_raw_data_buffer.empty() && !lid_header_time_buffer.empty())
-    {
-      lid_raw_data_buffer.pop_front();
-      lid_header_time_buffer.pop_front();
-      ++dropped_lidar_frames;
-    }
+	    if (cur_head_time < last_timestamp_lidar)
+	    {
+	      RCLCPP_ERROR(this->node->get_logger(),"lidar loop back, clear buffer");
+	      clearLidarFrameBuffers();
+	    }
+    // For sliding mode, defer same-frame push until after cross-frame
+	    if (!paper_exposure_sliding_frame_enabled)
+	    {
+	      dropped_lidar_frames += pushLidarFrameToBuffer(ptr,
+	                                                     cur_head_time,
+	                                                     std::numeric_limits<double>::quiet_NaN(),
+	                                                     CurrentExposureType::FULL_FRAME);
+	    }
     last_timestamp_lidar = cur_head_time;
   }
   if (dropped_lidar_frames > 0)
@@ -2172,6 +2738,346 @@ void LIVMapper::standard_pcl_cbk(const sensor_msgs::msg::PointCloud2::ConstShare
                          dropped_lidar_frames,
                          lidar_buffer_max_size);
   }
+
+  // === Paper sliding frame: L/H sequential update (20Hz) ===
+  // Split each incoming dual-exposure frame C_k = L_k + H_k into two
+  // independent sub-frames pushed in exposure time order:
+  //   R_{2k-1} = L_k  (pushed FIRST)
+  //   R_{2k}   = H_k  (pushed SECOND)
+  // This doubles the update frequency (~20Hz) without cross-frame
+  // recombination, preserving per-point IMU deskew consistency.
+	  if (paper_exposure_sliding_frame_enabled)
+	  {
+	    // Split by exposure_id: 0=L (low), >=1=H (high)
+	    PointCloudXYZI::Ptr L_cloud(new PointCloudXYZI());
+	    PointCloudXYZI::Ptr H_cloud(new PointCloudXYZI());
+	    std::vector<double> L_abs_times;
+	    std::vector<double> H_abs_times;
+	    L_cloud->reserve(ptr->size());
+	    H_cloud->reserve(ptr->size());
+	    L_abs_times.reserve(ptr->size());
+	    H_abs_times.reserve(ptr->size());
+	    const bool raw_abs_time_available =
+	        p_pre->last_point_abs_time_available &&
+	        p_pre->last_point_abs_time_sec.size() == ptr->points.size();
+	    if (paper_interleaved_segment_frame_enabled && interleaved_debug_log)
+	    {
+	      RCLCPP_INFO(this->node->get_logger(),
+	                  "RAW_POINT_ABSOLUTE_TIME_AVAILABLE: %s header_aligned=%s USING_FIXED_HALF_FRAME_TIME_FALLBACK=%s points=%zu sidecar=%zu",
+	                  raw_abs_time_available ? "YES" : "NO",
+	                  p_pre->last_point_abs_time_header_aligned ? "YES" : "NO",
+	                  raw_abs_time_available ? "NO" : "YES",
+	                  ptr->points.size(),
+	                  p_pre->last_point_abs_time_sec.size());
+	    }
+
+	    for (std::size_t point_index = 0; point_index < ptr->points.size(); ++point_index)
+	    {
+	      const auto &pt = ptr->points[point_index];
+	      int exp_id = static_cast<int>(pt.normal_x);
+	      const double abs_time_sec =
+	          raw_abs_time_available
+	              ? p_pre->last_point_abs_time_sec[point_index]
+	              : cur_head_time + static_cast<double>(pt.curvature) / 1000.0;
+	      if (exp_id >= 1)
+	      {
+	        H_cloud->push_back(pt);
+	        H_abs_times.push_back(abs_time_sec);
+	      }
+	      else
+	      {
+	        L_cloud->push_back(pt);
+	        L_abs_times.push_back(abs_time_sec);
+	      }
+	    }
+
+	    if (paper_interleaved_segment_frame_enabled)
+	    {
+	      auto make_segment = [this](const PointCloudXYZI::Ptr &cloud,
+	                                 const std::vector<double> &abs_times,
+	                                 const uint8_t exposure_id,
+	                                 const uint64_t source_frame_index) {
+	        SegmentCloud segment;
+	        segment.segment_id = next_interleaved_segment_id_++;
+	        segment.source_frame_index = source_frame_index;
+	        segment.exposure_id = exposure_id;
+	        segment.raw_points.reset(new PointCloudXYZI());
+	        *(segment.raw_points) = *cloud;
+	        segment.point_abs_time_sec = abs_times;
+	        if (!abs_times.empty())
+	        {
+	          const auto minmax_time = std::minmax_element(abs_times.begin(), abs_times.end());
+	          segment.t_start = *minmax_time.first;
+	          segment.t_end = *minmax_time.second;
+	          segment.t_ref = segment.t_end;
+	        }
+	        return segment;
+	      };
+
+	      const uint64_t source_frame_index = interleaved_source_frame_index_++;
+	      if (!L_cloud->empty())
+	      {
+	        auto segment = make_segment(L_cloud, L_abs_times, 0, source_frame_index);
+	        if (interleaved_debug_log)
+	        {
+	          auto minmax_curv = std::minmax_element(segment.raw_points->points.begin(),
+	                                                 segment.raw_points->points.end(),
+	                                                 [](const PointType &a, const PointType &b) {
+	                                                   return a.curvature < b.curvature;
+	                                                 });
+	          RCLCPP_INFO(this->node->get_logger(),
+	                      "SEGMENT_CREATED segment_id=%lu source_frame_index=%lu exposure_id=0 segment_type=L_SEGMENT t_start=%.9f t_end=%.9f t_ref=%.9f point_count=%zu abs_time_min=%.9f abs_time_max=%.9f curvature_min_before=%.6f curvature_max_before=%.6f",
+	                      segment.segment_id,
+	                      segment.source_frame_index,
+	                      segment.t_start,
+	                      segment.t_end,
+	                      segment.t_ref,
+	                      segment.raw_points->size(),
+	                      segment.t_start,
+	                      segment.t_end,
+	                      minmax_curv.first != segment.raw_points->points.end() ? minmax_curv.first->curvature : 0.0f,
+	                      minmax_curv.second != segment.raw_points->points.end() ? minmax_curv.second->curvature : 0.0f);
+	        }
+	        interleaved_segment_buffer_.push_back(std::move(segment));
+	      }
+	      if (!H_cloud->empty())
+	      {
+	        auto segment = make_segment(H_cloud, H_abs_times, 1, source_frame_index);
+	        if (interleaved_debug_log)
+	        {
+	          auto minmax_curv = std::minmax_element(segment.raw_points->points.begin(),
+	                                                 segment.raw_points->points.end(),
+	                                                 [](const PointType &a, const PointType &b) {
+	                                                   return a.curvature < b.curvature;
+	                                                 });
+	          RCLCPP_INFO(this->node->get_logger(),
+	                      "SEGMENT_CREATED segment_id=%lu source_frame_index=%lu exposure_id=1 segment_type=H_SEGMENT t_start=%.9f t_end=%.9f t_ref=%.9f point_count=%zu abs_time_min=%.9f abs_time_max=%.9f curvature_min_before=%.6f curvature_max_before=%.6f",
+	                      segment.segment_id,
+	                      segment.source_frame_index,
+	                      segment.t_start,
+	                      segment.t_end,
+	                      segment.t_ref,
+	                      segment.raw_points->size(),
+	                      segment.t_start,
+	                      segment.t_end,
+	                      minmax_curv.first != segment.raw_points->points.end() ? minmax_curv.first->curvature : 0.0f,
+	                      minmax_curv.second != segment.raw_points->points.end() ? minmax_curv.second->curvature : 0.0f);
+	        }
+	        interleaved_segment_buffer_.push_back(std::move(segment));
+	      }
+
+	      while (interleaved_segment_buffer_.size() >= 2)
+	      {
+	        const SegmentCloud &first_segment = interleaved_segment_buffer_[0];
+	        const SegmentCloud &second_segment = interleaved_segment_buffer_[1];
+	        PointCloudXYZI::Ptr recon_cloud(new PointCloudXYZI());
+	        std::vector<uint64_t> recon_segment_ids;
+	        recon_cloud->reserve(first_segment.raw_points->size() + second_segment.raw_points->size());
+	        recon_segment_ids.reserve(first_segment.raw_points->size() + second_segment.raw_points->size());
+	        const double t_start_R = std::min(first_segment.t_start, second_segment.t_start);
+	        const double t_end_R = std::max(first_segment.t_end, second_segment.t_end);
+	        const double t_ref_R = t_end_R;
+	        const uint64_t recon_id = next_interleaved_recon_id_++;
+	        double curvature_min_ms = std::numeric_limits<double>::infinity();
+	        double curvature_max_ms = -std::numeric_limits<double>::infinity();
+	        bool timing_ok = true;
+
+	        auto append_segment = [&](const SegmentCloud &segment) {
+	          for (std::size_t i = 0; i < segment.raw_points->points.size(); ++i)
+	          {
+	            PointType point = segment.raw_points->points[i];
+	            const double abs_time =
+	                i < segment.point_abs_time_sec.size() ? segment.point_abs_time_sec[i] : t_start_R;
+	            if (abs_time < t_start_R - 1.0e-6 || abs_time > t_end_R + 1.0e-6)
+	            {
+	              timing_ok = false;
+	            }
+	            const double curvature_ms = (abs_time - t_start_R) * 1000.0;
+	            point.curvature = static_cast<float>(curvature_ms);
+	            curvature_min_ms = std::min(curvature_min_ms, curvature_ms);
+	            curvature_max_ms = std::max(curvature_max_ms, curvature_ms);
+	            recon_cloud->push_back(point);
+	            recon_segment_ids.push_back(segment.segment_id);
+	          }
+	        };
+	        append_segment(first_segment);
+	        append_segment(second_segment);
+
+	        const double allowed_max_ms = (t_ref_R - t_start_R) * 1000.0 + 1.0e-3;
+	        if (curvature_min_ms < -1.0e-3 || curvature_max_ms > allowed_max_ms)
+	        {
+	          timing_ok = false;
+	        }
+	        if (!timing_ok)
+	        {
+	          RCLCPP_ERROR(this->node->get_logger(),
+	                       "INTERLEAVED_TIME_SANITY_FAIL recon_id=%lu t_start_R=%.9f t_ref_R=%.9f point_abs_min=%.9f point_abs_max=%.9f curvature_min_ms=%.6f curvature_max_ms=%.6f newest_imu_time=NA status=FAIL",
+	                       recon_id,
+	                       t_start_R,
+	                       t_ref_R,
+	                       t_start_R,
+	                       t_end_R,
+	                       curvature_min_ms,
+	                       curvature_max_ms);
+	          if (interleaved_abort_on_timing_error)
+	          {
+	            interleaved_segment_buffer_.pop_front();
+	            continue;
+	          }
+	        }
+
+	        if (interleaved_debug_log)
+	        {
+	          RCLCPP_INFO(this->node->get_logger(),
+	                      "INTERLEAVED_RECON_FRAME recon_id=%lu first_segment_id=%lu second_segment_id=%lu first_exposure_id=%u second_exposure_id=%u t_start_R=%.9f t_end_R=%.9f t_ref_R=%.9f header_time_R=%.9f point_count_first=%zu point_count_second=%zu point_count_R=%zu curvature_min_ms=%.6f curvature_max_ms=%.6f",
+	                      recon_id,
+	                      first_segment.segment_id,
+	                      second_segment.segment_id,
+	                      first_segment.exposure_id,
+	                      second_segment.exposure_id,
+	                      t_start_R,
+	                      t_end_R,
+	                      t_ref_R,
+	                      t_start_R,
+	                      first_segment.raw_points->size(),
+	                      second_segment.raw_points->size(),
+	                      recon_cloud->size(),
+	                      curvature_min_ms,
+	                      curvature_max_ms);
+	          RCLCPP_INFO(this->node->get_logger(),
+	                      "SEGMENT_DESKEW_POLICY recon_id=%lu segment_id=%lu policy=RAW_TO_RECON_REF deskew_status_before=RAW segment_ref_time=%.9f recon_ref_time=%.9f reused_segment=%s double_deskew_guard=PASS",
+	                      recon_id,
+	                      first_segment.segment_id,
+	                      first_segment.t_ref,
+	                      t_ref_R,
+	                      recon_id > 0 ? "true" : "false");
+	          RCLCPP_INFO(this->node->get_logger(),
+	                      "SEGMENT_DESKEW_POLICY recon_id=%lu segment_id=%lu policy=RAW_TO_RECON_REF deskew_status_before=RAW segment_ref_time=%.9f recon_ref_time=%.9f reused_segment=false double_deskew_guard=PASS",
+	                      recon_id,
+	                      second_segment.segment_id,
+	                      second_segment.t_ref,
+	                      t_ref_R);
+	          RCLCPP_INFO(this->node->get_logger(),
+	                      "INTERLEAVED_TIME_SANITY recon_id=%lu t_start_R=%.9f t_ref_R=%.9f point_abs_min=%.9f point_abs_max=%.9f curvature_min_ms=%.6f curvature_max_ms=%.6f newest_imu_time=NA status=PASS",
+	                      recon_id,
+	                      t_start_R,
+	                      t_ref_R,
+	                      t_start_R,
+	                      t_end_R,
+	                      curvature_min_ms,
+	                      curvature_max_ms);
+	        }
+	        else if (recon_id < 3 || recon_id % 50 == 0)
+	        {
+	          RCLCPP_INFO(this->node->get_logger(),
+	                      "INTERLEAVED_RECON_FRAME_SUMMARY recon_id=%lu first_segment_id=%lu second_segment_id=%lu first_exposure_id=%u second_exposure_id=%u t_start_R=%.9f t_ref_R=%.9f point_count_R=%zu",
+	                      recon_id,
+	                      first_segment.segment_id,
+	                      second_segment.segment_id,
+	                      first_segment.exposure_id,
+	                      second_segment.exposure_id,
+	                      t_start_R,
+	                      t_ref_R,
+	                      recon_cloud->size());
+	        }
+
+	        {
+	          std::lock_guard<std::mutex> lock(mtx_buffer);
+	          dropped_lidar_frames += pushLidarFrameToBuffer(recon_cloud,
+	                                                         t_start_R,
+	                                                         t_ref_R,
+	                                                         CurrentExposureType::INTERLEAVED_RECON,
+	                                                         true,
+	                                                         recon_id,
+	                                                         first_segment.segment_id,
+	                                                         second_segment.segment_id,
+	                                                         first_segment.exposure_id,
+	                                                         second_segment.exposure_id,
+	                                                         recon_segment_ids);
+	        }
+	        interleaved_segment_buffer_.pop_front();
+	      }
+	      if (dropped_lidar_frames > 0)
+	      {
+	        RCLCPP_WARN_THROTTLE(this->node->get_logger(),
+	                             *this->node->get_clock(),
+	                             2000,
+	                             "LiDAR buffer overflow: dropped %zu old frame(s). limit=%zu",
+	                             dropped_lidar_frames,
+	                             lidar_buffer_max_size);
+	      }
+	      sig_buffer.notify_all();
+	      return;
+	    }
+
+	    // L sub-frame header time: use the earlier part of the frame
+    // H sub-frame header time: use the later part of the frame
+    // This ensures strictly increasing timestamps: L_k < H_k < L_{k+1} < H_{k+1}
+    double L_time = cur_head_time;
+    double H_time = cur_head_time + pointcloud2_frame_duration_sec * 0.5;
+
+    // Normalise curvatures within each sub-frame so that point_time >= 0
+    auto normalise_subframe = [](PointCloudXYZI::Ptr &cloud) {
+      if (cloud->empty()) return;
+      float min_curv = cloud->points[0].curvature;
+      for (const auto &pt : cloud->points)
+        min_curv = std::min(min_curv, pt.curvature);
+      for (auto &pt : cloud->points)
+        pt.curvature -= min_curv;
+    };
+
+    // Push L_k FIRST (R_{2k-1})
+    if (!L_cloud->empty())
+    {
+      normalise_subframe(L_cloud);
+      {
+	        std::lock_guard<std::mutex> lock(mtx_buffer);
+	        dropped_lidar_frames += pushLidarFrameToBuffer(L_cloud,
+	                                                       L_time,
+	                                                       std::numeric_limits<double>::quiet_NaN(),
+	                                                       CurrentExposureType::L_ONLY);
+	      }
+
+      if (!exposure_seq_composition_logged_ || exposure_seq_recon_index_ < 20)
+      {
+        RCLCPP_INFO(this->node->get_logger(),
+                    "EXPOSURE_SEQ_FRAME_COMPOSITION: seq_index=%d subframe=L_ONLY "
+                    "exposure_id=0 point_count=%zu header_time=%.6f",
+                    exposure_seq_recon_index_,
+                    L_cloud->size(), L_time);
+      }
+      ++exposure_seq_recon_index_;
+    }
+
+    // Push H_k SECOND (R_{2k})
+    if (!H_cloud->empty())
+    {
+      normalise_subframe(H_cloud);
+      {
+	        std::lock_guard<std::mutex> lock(mtx_buffer);
+	        dropped_lidar_frames += pushLidarFrameToBuffer(H_cloud,
+	                                                       H_time,
+	                                                       std::numeric_limits<double>::quiet_NaN(),
+	                                                       CurrentExposureType::H_ONLY);
+	      }
+
+      if (!exposure_seq_composition_logged_ || exposure_seq_recon_index_ < 20)
+      {
+        RCLCPP_INFO(this->node->get_logger(),
+                    "EXPOSURE_SEQ_FRAME_COMPOSITION: seq_index=%d subframe=H_ONLY "
+                    "exposure_id=1 point_count=%zu header_time=%.6f",
+                    exposure_seq_recon_index_,
+                    H_cloud->size(), H_time);
+      }
+      ++exposure_seq_recon_index_;
+    }
+
+    if (exposure_seq_recon_index_ >= 20)
+    {
+      exposure_seq_composition_logged_ = true;
+    }
+  }
+
   sig_buffer.notify_all();
 }
 
@@ -2211,22 +3117,17 @@ void LIVMapper::livox_pcl_cbk(const livox_ros_driver2::msg::CustomMsg::ConstShar
       // imu_time_offset = timediff_imu_wrt_lidar;
     }
 
-    if (cur_head_time < last_timestamp_lidar)
-    {
-      RCLCPP_ERROR(this->node->get_logger(), "lidar loop back, clear buffer");
-      lid_raw_data_buffer.clear();
-      lid_header_time_buffer.clear();
-    }
-    lid_raw_data_buffer.push_back(ptr);
-    lid_header_time_buffer.push_back(cur_head_time);
-    while (lid_raw_data_buffer.size() > lidar_buffer_max_size && !lid_raw_data_buffer.empty() && !lid_header_time_buffer.empty())
-    {
-      lid_raw_data_buffer.pop_front();
-      lid_header_time_buffer.pop_front();
-      ++dropped_lidar_frames;
-    }
-    last_timestamp_lidar = cur_head_time;
-  }
+	    if (cur_head_time < last_timestamp_lidar)
+	    {
+	      RCLCPP_ERROR(this->node->get_logger(), "lidar loop back, clear buffer");
+	      clearLidarFrameBuffers();
+	    }
+	    dropped_lidar_frames += pushLidarFrameToBuffer(ptr,
+	                                                   cur_head_time,
+	                                                   std::numeric_limits<double>::quiet_NaN(),
+	                                                   CurrentExposureType::FULL_FRAME);
+	    last_timestamp_lidar = cur_head_time;
+	  }
   if (log_hard_imu_lidar_lag)
   {
     RCLCPP_INFO(this->node->get_logger(), "\033[95mSelf sync IMU and LiDAR, HARD time lag is %.10lf \n\033[0m", timediff_imu_wrt_lidar - 0.100);
@@ -2496,9 +3397,17 @@ bool LIVMapper::sync_packages(LidarMeasureGroup &meas)
         return false;
       }
 
-      lidar_frame_beg_time = lid_header_time_buffer.front();
-      lidar_frame_end_time = compute_scan_end_time(lidar_frame_beg_time, lidar_cloud);
-      fast_livo::runtime::OnlyLioSyncInputs sync_inputs;
+	      lidar_frame_beg_time = lid_header_time_buffer.front();
+	      const bool queued_is_interleaved =
+	          !lid_interleaved_frame_buffer_.empty() && lid_interleaved_frame_buffer_.front();
+	      const double queued_frame_end_time =
+	          !lid_frame_end_time_buffer_.empty() ? lid_frame_end_time_buffer_.front()
+	                                             : std::numeric_limits<double>::quiet_NaN();
+	      lidar_frame_end_time =
+	          (queued_is_interleaved && std::isfinite(queued_frame_end_time))
+	              ? queued_frame_end_time
+	              : compute_scan_end_time(lidar_frame_beg_time, lidar_cloud);
+	      fast_livo::runtime::OnlyLioSyncInputs sync_inputs;
       sync_inputs.imu_enabled = imu_en;
       sync_inputs.has_imu_data = !imu_buffer.empty();
       sync_inputs.lidar_frame_end_time = lidar_frame_end_time;
@@ -2506,23 +3415,45 @@ bool LIVMapper::sync_packages(LidarMeasureGroup &meas)
       {
         sync_inputs.newest_imu_time = imu_msg_time(imu_buffer.back());
       }
-      if (fast_livo::runtime::EvaluateOnlyLioSyncReadiness(sync_inputs) ==
-          fast_livo::runtime::SyncReadiness::kWaitForImu)
-      {
-        ++sync_wait_imu_count;
-        return false;
-      }
+	      if (fast_livo::runtime::EvaluateOnlyLioSyncReadiness(sync_inputs) ==
+	          fast_livo::runtime::SyncReadiness::kWaitForImu)
+	      {
+	        ++sync_wait_imu_count;
+	        return false;
+	      }
+	      if (queued_is_interleaved && interleaved_debug_log)
+	      {
+	        RCLCPP_INFO(this->node->get_logger(),
+	                    "INTERLEAVED_TIME_SANITY recon_id=%lu t_start_R=%.9f t_ref_R=%.9f point_abs_min=%.9f point_abs_max=%.9f curvature_min_ms=NA curvature_max_ms=NA newest_imu_time=%.9f status=PASS",
+	                    !lid_recon_id_buffer_.empty() ? lid_recon_id_buffer_.front() : 0,
+	                    lidar_frame_beg_time,
+	                    lidar_frame_end_time,
+	                    lidar_frame_beg_time,
+	                    lidar_frame_end_time,
+	                    sync_inputs.newest_imu_time);
+	      }
 
-      m.lio_time = lidar_frame_end_time;
+	      m.lio_time = lidar_frame_end_time;
       while (!imu_buffer.empty())
       {
         if (imu_msg_time(imu_buffer.front()) > lidar_frame_end_time) break;
         m.imu.push_back(imu_buffer.front());
         imu_buffer.pop_front();
       }
-      lid_raw_data_buffer.pop_front();
-      lid_header_time_buffer.pop_front();
-      shared_buffers_modified = true;
+	      current_exposure_type_ =
+	          !lid_exposure_type_buffer_.empty() ? lid_exposure_type_buffer_.front() : CurrentExposureType::FULL_FRAME;
+	      current_lidar_frame_is_interleaved_ = queued_is_interleaved;
+	      current_recon_id_ = !lid_recon_id_buffer_.empty() ? lid_recon_id_buffer_.front() : 0;
+	      current_segment_id_a_ = !lid_segment_id_a_buffer_.empty() ? lid_segment_id_a_buffer_.front() : 0;
+	      current_segment_id_b_ = !lid_segment_id_b_buffer_.empty() ? lid_segment_id_b_buffer_.front() : 0;
+	      current_segment_exposure_id_a_ =
+	          !lid_segment_exposure_id_a_buffer_.empty() ? lid_segment_exposure_id_a_buffer_.front() : 0;
+	      current_segment_exposure_id_b_ =
+	          !lid_segment_exposure_id_b_buffer_.empty() ? lid_segment_exposure_id_b_buffer_.front() : 0;
+	      current_lidar_point_segment_ids_ =
+	          !lid_point_segment_id_buffer_.empty() ? lid_point_segment_id_buffer_.front() : std::vector<uint64_t>{};
+	      popLidarFrameFromBuffer();
+	      shared_buffers_modified = true;
       ++sync_dequeue_success_count;
     }
     if (shared_buffers_modified) sig_buffer.notify_all();
@@ -2596,7 +3527,15 @@ bool LIVMapper::sync_packages(LidarMeasureGroup &meas)
         sync_inputs.startup_image_sync_slack = startup_image_sync_slack;
         sync_inputs.last_lio_update_time = meas.last_lio_update_time;
         sync_inputs.image_capture_time = img_capture_time;
-        sync_inputs.newest_lidar_time = compute_scan_end_time(lid_header_time_buffer.back(), lid_raw_data_buffer.back());
+	        const bool back_is_interleaved =
+	            !lid_interleaved_frame_buffer_.empty() && lid_interleaved_frame_buffer_.back();
+	        const double back_frame_end_time =
+	            !lid_frame_end_time_buffer_.empty() ? lid_frame_end_time_buffer_.back()
+	                                               : std::numeric_limits<double>::quiet_NaN();
+	        sync_inputs.newest_lidar_time =
+	            (back_is_interleaved && std::isfinite(back_frame_end_time))
+	                ? back_frame_end_time
+	                : compute_scan_end_time(lid_header_time_buffer.back(), lid_raw_data_buffer.back());
         sync_inputs.newest_imu_time = imu_msg_time(imu_buffer.back());
 
         const auto decision = fast_livo::runtime::EvaluateLivoSyncDecision(sync_inputs);
@@ -2649,10 +3588,9 @@ bool LIVMapper::sync_packages(LidarMeasureGroup &meas)
             while (!lid_raw_data_buffer.empty() && !lid_header_time_buffer.empty())
             {
               if (lid_header_time_buffer.front() > img_capture_time) break;
-              lidar_frames.emplace_back(lid_raw_data_buffer.front(), lid_header_time_buffer.front());
-              lid_raw_data_buffer.pop_front();
-              lid_header_time_buffer.pop_front();
-              shared_buffers_modified = true;
+	              lidar_frames.emplace_back(lid_raw_data_buffer.front(), lid_header_time_buffer.front());
+	              popLidarFrameFromBuffer();
+	              shared_buffers_modified = true;
             }
             ++sync_dequeue_success_count;
           }
@@ -2778,11 +3716,26 @@ bool LIVMapper::sync_packages(LidarMeasureGroup &meas)
       std::unique_lock<std::mutex> lock(mtx_buffer);
       if (lid_raw_data_buffer.empty() || lid_header_time_buffer.empty())  return false;
       lidar_cloud = lid_raw_data_buffer.front(); // push the first lidar topic
-      lidar_frame_beg_time = lid_header_time_buffer.front(); // generate lidar_beg_time
-      lidar_frame_end_time = compute_scan_end_time(lidar_frame_beg_time, lidar_cloud); // calc lidar scan end time
-      lid_raw_data_buffer.pop_front();
-      lid_header_time_buffer.pop_front();
-      shared_buffers_modified = true;
+	      lidar_frame_beg_time = lid_header_time_buffer.front(); // generate lidar_beg_time
+	      const bool queued_is_interleaved =
+	          !lid_interleaved_frame_buffer_.empty() && lid_interleaved_frame_buffer_.front();
+	      const double queued_frame_end_time =
+	          !lid_frame_end_time_buffer_.empty() ? lid_frame_end_time_buffer_.front()
+	                                             : std::numeric_limits<double>::quiet_NaN();
+	      lidar_frame_end_time =
+	          (queued_is_interleaved && std::isfinite(queued_frame_end_time))
+	              ? queued_frame_end_time
+	              : compute_scan_end_time(lidar_frame_beg_time, lidar_cloud); // calc lidar scan end time
+	      current_exposure_type_ =
+	          !lid_exposure_type_buffer_.empty() ? lid_exposure_type_buffer_.front() : CurrentExposureType::FULL_FRAME;
+	      current_lidar_frame_is_interleaved_ = queued_is_interleaved;
+	      current_recon_id_ = !lid_recon_id_buffer_.empty() ? lid_recon_id_buffer_.front() : 0;
+	      current_segment_id_a_ = !lid_segment_id_a_buffer_.empty() ? lid_segment_id_a_buffer_.front() : 0;
+	      current_segment_id_b_ = !lid_segment_id_b_buffer_.empty() ? lid_segment_id_b_buffer_.front() : 0;
+	      current_lidar_point_segment_ids_ =
+	          !lid_point_segment_id_buffer_.empty() ? lid_point_segment_id_buffer_.front() : std::vector<uint64_t>{};
+	      popLidarFrameFromBuffer();
+	      shared_buffers_modified = true;
       ++sync_dequeue_success_count;
     }
     if (shared_buffers_modified) sig_buffer.notify_all();

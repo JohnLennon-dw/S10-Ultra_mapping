@@ -27,6 +27,19 @@ Log/*.txt
 *.orig
 *.rej
 
+# Claude Code and worktree artifacts
+.claude/
+
+# Capital-L Log directory (PCD dumps, maps, large data)
+Log/
+
+# Compiled libraries and object files (from in-source builds)
+*.a
+*.o
+
+# Diagnostic backup files
+*.bak_diag
+
 # Editor / OS temporary files
 *~
 *.swp

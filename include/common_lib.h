@@ -23,6 +23,7 @@ which is included as part of this source code package.
 #include <tf2_ros/transform_broadcaster.h>
 #include <tf2/LinearMath/Transform.hpp>
 #include <tf2/LinearMath/Quaternion.hpp>
+#include <cstdint>
 
 using namespace std;
 // using namespace Eigen;   // avoid cmake error: reference to ‘Matrix’ is ambiguous
@@ -112,7 +113,14 @@ typedef struct pointWithVar
   Eigen::Matrix3d var;
   Eigen::Matrix3d point_crossmat;
   Eigen::Vector3d normal;
-  pointWithVar()
+	  uint8_t exposure_id;
+	  bool has_exposure_id;
+	  double range_m;
+	  double distance_exposure_weight;
+	  uint64_t segment_id;
+	  bool has_segment_id;
+	  bool map_insert_allowed;
+	  pointWithVar()
   {
     var_nostate = Eigen::Matrix3d::Zero();
     var = Eigen::Matrix3d::Zero();
@@ -122,8 +130,15 @@ typedef struct pointWithVar
     point_i = Eigen::Vector3d::Zero();
     point_w = Eigen::Vector3d::Zero();
     normal = Eigen::Vector3d::Zero();
-  };
-} pointWithVar;
+    exposure_id = 0;
+    has_exposure_id = false;
+	    range_m = 0.0;
+	    distance_exposure_weight = 1.0;
+	    segment_id = 0;
+	    has_segment_id = false;
+	    map_insert_allowed = true;
+	  };
+	} pointWithVar;
 
 
 struct StatesGroup

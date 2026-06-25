@@ -177,6 +177,7 @@ Preprocess::Preprocess() : feature_enabled(0), lidar_type(AVIA), blind(0.01), po
   pointcloud2_roi_field = "roi_index";
   pointcloud2_row_field = "row_pos";
   pointcloud2_col_field = "col_pos";
+  pointcloud2_exposure_field = "exposure_id";
   pointcloud2_timestamp_unit = fast_livo::data_contract::TimestampUnit::kUnknown;
   pointcloud2_timestamp_scale_to_ms = 1e-3;
   pointcloud2_timestamp_is_relative = false;
@@ -185,6 +186,9 @@ Preprocess::Preprocess() : feature_enabled(0), lidar_type(AVIA), blind(0.01), po
   pointcloud2_non_monotonic_warned = false;
   pointcloud2_frame_duration_ms = 0.0;
   pointcloud2_fixed_duration_logged = false;
+  last_point_abs_time_sec.clear();
+  last_point_abs_time_available = false;
+  last_point_abs_time_header_aligned = false;
   point_time_non_monotonic_count = 0;
   point_time_sort_applied_count = 0;
   point_time_normalization_applied_count = 0;
@@ -215,6 +219,7 @@ void Preprocess::configurePointCloud2Layout(const std::string &x_field,
                                             const std::string &roi_field,
                                             const std::string &row_field,
                                             const std::string &col_field,
+                                            const std::string &exposure_field,
                                             const fast_livo::data_contract::TimestampUnit timestamp_unit,
                                             double timestamp_scale_to_ms,
                                             bool timestamp_is_relative,
@@ -230,6 +235,7 @@ void Preprocess::configurePointCloud2Layout(const std::string &x_field,
   pointcloud2_roi_field = roi_field;
   pointcloud2_row_field = row_field;
   pointcloud2_col_field = col_field;
+  pointcloud2_exposure_field = exposure_field;
   pointcloud2_timestamp_unit = timestamp_unit;
   pointcloud2_timestamp_scale_to_ms = timestamp_scale_to_ms > 0.0 ? timestamp_scale_to_ms : 1.0;
   pointcloud2_timestamp_is_relative = timestamp_is_relative;
@@ -248,6 +254,9 @@ void Preprocess::process(const sensor_msgs::msg::PointCloud2::ConstSharedPtr &ms
                          PointCloudXYZI::Ptr &pcl_out,
                          const fast_livo::sensor_bridge::PointTimeAssessment *point_time_assessment)
 {
+  last_point_abs_time_sec.clear();
+  last_point_abs_time_available = false;
+  last_point_abs_time_header_aligned = false;
   switch (lidar_type)
   {
   case MRDVS:              // 新增分支
@@ -1322,6 +1331,9 @@ void Preprocess::mrdvs_handler(const sensor_msgs::msg::PointCloud2::ConstSharedP
   pl_surf.clear();
   pl_corn.clear();
   pl_full.clear();
+  last_point_abs_time_sec.clear();
+  last_point_abs_time_available = false;
+  last_point_abs_time_header_aligned = false;
   last_point_time_summary = PointTimeDecisionSummary{};
   last_point_time_summary.assessed = true;
   last_point_time_summary.used_absolute = !pointcloud2_timestamp_is_relative;
@@ -1350,6 +1362,7 @@ void Preprocess::mrdvs_handler(const sensor_msgs::msg::PointCloud2::ConstSharedP
   const PointField *roi_field = findPointField(*msg, pointcloud2_roi_field);
   const PointField *row_field = findPointField(*msg, pointcloud2_row_field);
   const PointField *col_field = findPointField(*msg, pointcloud2_col_field);
+  const PointField *exposure_field = findPointField(*msg, pointcloud2_exposure_field);
 
   if (x_field == nullptr || y_field == nullptr || z_field == nullptr)
   {
@@ -1435,6 +1448,9 @@ void Preprocess::mrdvs_handler(const sensor_msgs::msg::PointCloud2::ConstSharedP
     std::uint8_t roi = 0;
     std::uint16_t row = 0;
     std::uint16_t col = 0;
+    std::uint8_t exposure_id = 0;
+    bool has_exposure_id = false;
+    double range_m = 0.0;
     std::size_t original_index = 0;
   };
   std::vector<MrdvsPointRecord> records;
@@ -1450,6 +1466,7 @@ void Preprocess::mrdvs_handler(const sensor_msgs::msg::PointCloud2::ConstSharedP
     double roi_value = 0.0;
     double row_value = 0.0;
     double col_value = 0.0;
+    double exposure_value = 0.0;
 
     if (!readCoordinateField(point_data, *x_field, x) ||
         !readCoordinateField(point_data, *y_field, y) ||
@@ -1542,6 +1559,18 @@ void Preprocess::mrdvs_handler(const sensor_msgs::msg::PointCloud2::ConstSharedP
     {
       record.col = static_cast<std::uint16_t>(std::min<double>(col_value, std::numeric_limits<std::uint16_t>::max()));
     }
+    if (exposure_field != nullptr &&
+        readNumericField(point_data, *exposure_field, exposure_value) &&
+        std::isfinite(exposure_value) &&
+        exposure_value >= 0.0)
+    {
+      record.exposure_id = static_cast<std::uint8_t>(std::min<double>(exposure_value, std::numeric_limits<std::uint8_t>::max()));
+      record.has_exposure_id = true;
+    }
+    record.range_m = std::sqrt(range);
+    record.point.normal_x = static_cast<float>(record.exposure_id);
+    record.point.normal_y = static_cast<float>(record.range_m);
+    record.point.normal_z = record.has_exposure_id ? 1.0f : 0.0f;
     records.push_back(record);
   }
 
@@ -1557,6 +1586,15 @@ void Preprocess::mrdvs_handler(const sensor_msgs::msg::PointCloud2::ConstSharedP
   pl_surf.clear();
   pl_surf.reserve(records.size());
   const double time_base = pointcloud2_timestamp_is_relative ? 0.0 : point_time_assessment->raw_min;
+  const double timestamp_scale_to_sec = pointcloud2_timestamp_scale_to_ms / 1000.0;
+  const double msg_header_time_sec = stamp2Sec(msg->header.stamp);
+  const double raw_base_time_sec = point_time_assessment->raw_min * timestamp_scale_to_sec;
+  const bool absolute_time_matches_ros_clock =
+      !pointcloud2_timestamp_is_relative &&
+      std::isfinite(raw_base_time_sec) &&
+      std::abs(raw_base_time_sec - msg_header_time_sec) < 2.0;
+  last_point_abs_time_header_aligned =
+      pointcloud2_timestamp_is_relative || !absolute_time_matches_ros_clock;
   for (auto &record : records)
   {
     const double point_time_offset =
@@ -1597,10 +1635,18 @@ void Preprocess::mrdvs_handler(const sensor_msgs::msg::PointCloud2::ConstSharedP
     });
   }
 
+  last_point_abs_time_sec.reserve(records.size());
   for (const auto &record : records)
   {
     pl_surf.points.push_back(record.point);
+    const double point_time_offset =
+        pointcloud2_timestamp_is_relative ? record.point_time : (record.point_time - time_base);
+    const double abs_time_sec = absolute_time_matches_ros_clock
+                                    ? record.point_time * timestamp_scale_to_sec
+                                    : msg_header_time_sec + point_time_offset * timestamp_scale_to_sec;
+    last_point_abs_time_sec.push_back(abs_time_sec);
   }
+  last_point_abs_time_available = last_point_abs_time_sec.size() == pl_surf.points.size();
 
   bool apply_normalization = false;
   if (pointcloud2_frame_duration_ms > 0.0 && pl_surf.points.size() > 1)
