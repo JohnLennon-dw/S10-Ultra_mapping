@@ -485,3 +485,7 @@ Useful references:
 ## 12. License
 
 The original FAST-LIVO2 source is released under GPLv2.
+
+## Optimized branch
+
+See [optimization notes and verification limits](docs/OPTIMIZATION_REVIEW.md) for the time-chain and LIO numerical changes. The original research branch remains unchanged.

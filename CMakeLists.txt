@@ -102,13 +102,8 @@ else()
   message(STATUS "Single core detected. Multithreading disabled.")
 endif()
 
-# Check for OpenMP support
-find_package(OpenMP QUIET)
-if(OpenMP_CXX_FOUND)
-  message(STATUS "OpenMP found")
-else()
-  message(STATUS "OpenMP not found, proceeding without it")
-endif()
+# omp_get_wtime is used even in single-threaded builds.
+find_package(OpenMP REQUIRED COMPONENTS CXX)
 
 # Check for mimalloc support
 find_package(mimalloc QUIET)
@@ -350,7 +345,7 @@ if(BUILD_TESTING)
     test/test_true_roi_timing.cpp
   )
   if(TARGET test_true_roi_timing)
-    target_link_libraries(test_true_roi_timing roi_deskew_timing)
+    target_link_libraries(test_true_roi_timing roi_deskew_timing imu_proc lio)
     ament_target_dependencies(test_true_roi_timing sensor_msgs tf2_ros)
   endif()
 endif()

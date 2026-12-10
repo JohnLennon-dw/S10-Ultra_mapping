@@ -680,7 +680,7 @@ void VoxelMapManager::StateEstimation(StatesGroup &state_propagat)
       pv.point_b << feat.x, feat.y, feat.z;
       pv.point_w << world_lidar->points[i].x, world_lidar->points[i].y, world_lidar->points[i].z;
       pv.has_exposure_id = std::isfinite(feat.normal_z) && feat.normal_z > 0.5f && std::isfinite(feat.normal_x);
-      const int exposure_id = static_cast<int>(std::lround(feat.normal_x));
+      const int exposure_id = std::isfinite(feat.normal_x) ? static_cast<int>(std::lround(std::clamp(feat.normal_x, 0.0f, 255.0f))) : 0;
       pv.exposure_id = static_cast<uint8_t>(std::max(0, std::min(255, exposure_id)));
 	      pv.range_m = (std::isfinite(feat.normal_y) && feat.normal_y > 0.0f) ? static_cast<double>(feat.normal_y) : pv.point_b.norm();
 	      pv.distance_exposure_weight = 1.0;
@@ -810,6 +810,14 @@ void VoxelMapManager::StateEstimation(StatesGroup &state_propagat)
       Hsub_T_R_inv.col(i) << A[0] * R_inv(i), A[1] * R_inv(i), A[2] * R_inv(i), ptpl_list_[i].normal_[0] * R_inv(i),
           ptpl_list_[i].normal_[1] * R_inv(i), ptpl_list_[i].normal_[2] * R_inv(i);
       meas_vec(i) = -ptpl_list_[i].dis_to_plane_;
+    }
+    const auto valid_weights = (R_inv.array().isFinite() && (R_inv.array() > 0.0)).count();
+    if (valid_weights < effct_feat_num_)
+    {
+      // Do not accept a partial/invalid covariance model as a reliable update.
+      state_ = state_before_scan;
+      last_measurement_reliable_ = false;
+      break;
     }
     if (iterCount == 0)
     {

@@ -514,13 +514,17 @@ void ImuProcess::Process2(LidarMeasureGroup &lidar_meas, StatesGroup &stat, Poin
     return;
   }
 
-  MeasureGroup meas = lidar_meas.measures.back();
+  if (lidar_meas.measures.empty())
+    throw std::runtime_error("Missing synchronized measurement group");
+  const MeasureGroup &meas = lidar_meas.measures.back();
 
   if (imu_need_init)
   {
     double pcl_end_time = lidar_meas.lio_vio_flg == LIO ? meas.lio_time : meas.vio_time;
     cur_pcl_un_->clear();
     if (meas.imu.empty()) { return; }
+    if (!std::isfinite(pcl_end_time) || stamp2Sec(meas.imu.back()->header.stamp) > pcl_end_time)
+      throw std::runtime_error("Invalid IMU initialization target");
     /// The very first lidar frame
     IMU_init(meas, stat, init_iter_num);
 
