@@ -148,6 +148,8 @@ struct DS_POINT
 };
 
 void calcBodyCov(Eigen::Vector3d &pb, const float range_inc, const float degree_inc, Eigen::Matrix3d &cov);
+M3D worldPointCovariance(const StatesGroup &state, const M3D &lidar_to_imu,
+                         const M3D &imu_point_skew, const M3D &lidar_cov);
 
 class VoxelOctoTree
 {

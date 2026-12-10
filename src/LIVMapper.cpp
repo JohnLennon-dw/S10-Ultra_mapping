@@ -1411,6 +1411,12 @@ void LIVMapper::gravityAlignment()
     _state.rot_end = G_R_I0 * _state.rot_end;
     _state.vel_end = G_R_I0 * _state.vel_end;
     _state.gravity = G_R_I0 * _state.gravity;
+    // The right attitude perturbation and body-frame biases are invariant to a world-frame rotation.
+    MD(DIM_STATE, DIM_STATE) J = MD(DIM_STATE, DIM_STATE)::Identity();
+    J.block<3, 3>(3, 3) = G_R_I0;
+    J.block<3, 3>(7, 7) = G_R_I0;
+    J.block<3, 3>(16, 16) = G_R_I0;
+    _state.cov = (J * _state.cov * J.transpose()).eval();
     gravity_align_finished = true;
     if (log_startup_status)
     {
@@ -1829,8 +1835,7 @@ void LIVMapper::handleLIO()
     voxelmap_manager->pv_list_[i].point_w << world_lidar->points[i].x, world_lidar->points[i].y, world_lidar->points[i].z;
     M3D point_crossmat = voxelmap_manager->cross_mat_list_[i];
     M3D var = voxelmap_manager->body_cov_list_[i];
-    var = (_state.rot_end * extR) * var * (_state.rot_end * extR).transpose() +
-          (-point_crossmat) * _state.cov.block<3, 3>(0, 0) * (-point_crossmat).transpose() + _state.cov.block<3, 3>(3, 3);
+    var = worldPointCovariance(_state, extR, point_crossmat, var);
     voxelmap_manager->pv_list_[i].var = var;
   }
 	  if (voxelmap_manager->last_measurement_reliable_ && !suppress_map_update)
