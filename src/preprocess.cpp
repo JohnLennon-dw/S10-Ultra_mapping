@@ -1664,11 +1664,12 @@ void Preprocess::mrdvs_handler(const sensor_msgs::msg::PointCloud2::ConstSharedP
     RoiPointTiming roi_timing;
     roi_timing.exposure_id = record.exposure_id;
     roi_timing.roi_id = record.roi;
+    roi_timing.source_frame_time_ns = fast_livo::deskew::SecondsToNanoseconds(msg_header_time_sec);
     roi_timing.point_absolute_time_ns = fast_livo::deskew::SecondsToNanoseconds(abs_time_sec);
     roi_timing.original_point_index = static_cast<std::uint32_t>(
         std::min<std::size_t>(record.original_index, std::numeric_limits<std::uint32_t>::max()));
     last_roi_point_timing.push_back(roi_timing);
-    if (!record.has_roi || !std::isfinite(abs_time_sec) || roi_timing.point_absolute_time_ns <= 0)
+    if (!record.has_roi || !record.has_exposure_id || !std::isfinite(abs_time_sec) || roi_timing.point_absolute_time_ns <= 0)
     {
       roi_timing_sidecar_valid = false;
     }

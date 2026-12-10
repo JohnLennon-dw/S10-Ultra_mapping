@@ -7,5 +7,6 @@
     enable_roi_undistortion: true
     enable_distance_exposure_weight: false
     enable_base_imu_deskew: true
+    enable_true_roi_time_compensation: true
     distance_exposure_high_weight_eta: 0.7
     distance_exposure_decay_lambda: 0.01

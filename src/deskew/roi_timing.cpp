@@ -3,23 +3,28 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
-#include <unordered_map>
-#include <unordered_set>
+#include <map>
+#include <set>
+#include <tuple>
 
 namespace fast_livo::deskew
 {
 namespace
 {
-std::uint16_t GroupKey(const RoiPointTiming &timing)
+using RoiGroupKey = std::tuple<std::int64_t, std::uint8_t, std::uint8_t>;
+RoiGroupKey GroupKey(const RoiPointTiming &timing)
 {
-  return static_cast<std::uint16_t>((static_cast<std::uint16_t>(timing.exposure_id) << 8U) |
-                                    static_cast<std::uint16_t>(timing.roi_id));
+  return {timing.source_frame_time_ns, timing.exposure_id, timing.roi_id};
 }
 } // namespace
 
 std::int64_t SecondsToNanoseconds(const double seconds)
 {
-  return static_cast<std::int64_t>(std::llround(seconds * 1.0e9));
+  const long double ns = static_cast<long double>(seconds) * 1.0e9L;
+  if (!std::isfinite(ns) || ns <= 0.0L ||
+      ns >= static_cast<long double>(std::numeric_limits<std::int64_t>::max()) - 0.5L)
+    return 0;
+  return static_cast<std::int64_t>(std::llround(ns));
 }
 
 double NanosecondsToSeconds(const std::int64_t nanoseconds)
@@ -29,11 +34,10 @@ double NanosecondsToSeconds(const std::int64_t nanoseconds)
 
 void RecomputeRoiSampleStarts(std::vector<RoiPointTiming> &timing)
 {
-  std::unordered_map<std::uint16_t, std::int64_t> group_start_ns;
-  group_start_ns.reserve(timing.size());
+  std::map<RoiGroupKey, std::int64_t> group_start_ns;
   for (const auto &point_timing : timing)
   {
-    const std::uint16_t key = GroupKey(point_timing);
+    const auto key = GroupKey(point_timing);
     auto iter = group_start_ns.find(key);
     if (iter == group_start_ns.end())
     {
@@ -98,11 +102,6 @@ bool ValidateRoiTiming(const std::vector<RoiPointTiming> &timing,
       set_reason("point offset does not match absolute-minus-ROI-sample formula");
       return false;
     }
-    if (point_timing.original_point_index > std::numeric_limits<std::uint32_t>::max())
-    {
-      set_reason("original point index is out of range");
-      return false;
-    }
   }
   set_reason("");
   return true;
@@ -118,8 +117,7 @@ RoiTimingSummary SummarizeRoiTiming(const std::vector<RoiPointTiming> &timing,
     return summary;
   }
 
-  std::unordered_set<std::uint16_t> groups;
-  groups.reserve(timing.size());
+  std::set<RoiGroupKey> groups;
   summary.min_point_time_ns = timing.front().point_absolute_time_ns;
   summary.max_point_time_ns = timing.front().point_absolute_time_ns;
   summary.min_reference_offset_ns = timing.front().point_absolute_time_ns - reference_time_ns;

@@ -82,6 +82,7 @@ struct RoiPointTiming
 {
   std::uint8_t exposure_id = 0;
   std::uint8_t roi_id = 0;
+  std::int64_t source_frame_time_ns = 0; // distinguishes repeated ROI IDs in different raw frames
   std::int64_t roi_sample_time_ns = 0;
   std::int64_t point_offset_inside_roi_ns = 0;
   std::int64_t point_absolute_time_ns = 0;

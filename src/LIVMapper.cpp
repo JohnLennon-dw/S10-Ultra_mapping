@@ -1312,6 +1312,8 @@ void LIVMapper::initializeComponents(rclcpp::Node::SharedPtr &node)
   slam_mode_ = (img_en && lidar_en) ? LIVO : imu_en ? ONLY_LIO : ONLY_LO;
   if (enable_true_roi_time_compensation && paper_roi_undistortion_enabled_ && slam_mode_ != ONLY_LIO)
     throw std::runtime_error("Strict ROI deskew currently requires LIO-only mode (ROI sidecar is not preserved by image cuts)");
+  if (paper_interleaved_segment_frame_enabled && paper_exposure_sliding_frame_enabled)
+    RCLCPP_WARN(this->node->get_logger(), "Experimental overlapping reconstruction: reused measurements are not independent across filter updates");
 }
 
 void LIVMapper::initializeFiles() 
@@ -2739,13 +2741,43 @@ void LIVMapper::standard_pcl_cbk(const sensor_msgs::msg::PointCloud2::ConstShare
     RCLCPP_WARN(this->node->get_logger(), "Dropping empty point cloud after preprocessing.");
     return;
   }
-  const bool input_roi_timing_available =
+  bool input_roi_timing_available =
       p_pre->last_roi_point_timing_available &&
       p_pre->last_roi_point_timing.size() == ptr->points.size();
-  const std::vector<RoiPointTiming> input_roi_timing =
+  std::vector<RoiPointTiming> input_roi_timing =
       input_roi_timing_available ? p_pre->last_roi_point_timing : std::vector<RoiPointTiming>{};
   const bool true_roi_requested_for_mode =
       enable_true_roi_time_compensation && paper_roi_undistortion_enabled_;
+  // The point sidecar and frame header must use the same calibrated time domain.
+  for (auto &timing : input_roi_timing)
+  {
+    timing.point_absolute_time_ns = fast_livo::deskew::SecondsToNanoseconds(
+        fast_livo::deskew::NanosecondsToSeconds(timing.point_absolute_time_ns) + lidar_time_offset);
+    timing.source_frame_time_ns = fast_livo::deskew::SecondsToNanoseconds(cur_head_time);
+  }
+  if (input_roi_timing_available)
+  {
+    fast_livo::deskew::RecomputeRoiSampleStarts(input_roi_timing);
+    input_roi_timing_available = fast_livo::deskew::ValidateRoiTiming(input_roi_timing, ptr->size(), nullptr);
+  }
+  if (true_roi_requested_for_mode && !input_roi_timing_available)
+  {
+    RCLCPP_WARN_THROTTLE(this->node->get_logger(), *this->node->get_clock(), 2000,
+                        "Dropping cloud: strict ROI mode requires valid point/exposure/ROI timestamps");
+    return;
+  }
+  double full_start = cur_head_time;
+  double full_end = std::numeric_limits<double>::quiet_NaN();
+  if (true_roi_requested_for_mode)
+  {
+    const auto timing = fast_livo::deskew::SummarizeRoiTiming(input_roi_timing, 0);
+    full_start = fast_livo::deskew::NanosecondsToSeconds(timing.min_point_time_ns);
+    full_end = fast_livo::deskew::NanosecondsToSeconds(timing.max_point_time_ns);
+    // In strict mode the propagated reference is the actual latest point time.
+    for (std::size_t i = 0; i < ptr->size(); ++i)
+      ptr->points[i].curvature = static_cast<float>(
+          (input_roi_timing[i].point_absolute_time_ns - timing.min_point_time_ns) * 1e-6);
+  }
   std::size_t dropped_lidar_frames = 0;
   {
     std::lock_guard<std::mutex> lock(mtx_buffer);
@@ -2758,8 +2790,8 @@ void LIVMapper::standard_pcl_cbk(const sensor_msgs::msg::PointCloud2::ConstShare
 	    if (!paper_exposure_sliding_frame_enabled)
 	    {
 	      dropped_lidar_frames += pushLidarFrameToBuffer(ptr,
-	                                                     cur_head_time,
-	                                                     std::numeric_limits<double>::quiet_NaN(),
+	                                                     full_start,
+	                                                     full_end,
 	                                                     CurrentExposureType::FULL_FRAME,
 	                                                     false,
 	                                                     0,
@@ -2827,7 +2859,7 @@ void LIVMapper::standard_pcl_cbk(const sensor_msgs::msg::PointCloud2::ConstShare
 	      int exp_id = static_cast<int>(pt.normal_x);
 	      const double abs_time_sec =
 	          raw_abs_time_available
-	              ? p_pre->last_point_abs_time_sec[point_index]
+	              ? p_pre->last_point_abs_time_sec[point_index] + lidar_time_offset
 	              : cur_head_time + static_cast<double>(pt.curvature) / 1000.0;
 	      if (exp_id >= 1)
 	      {
@@ -3108,87 +3140,47 @@ void LIVMapper::standard_pcl_cbk(const sensor_msgs::msg::PointCloud2::ConstShare
 	      return;
 	    }
 
-	    // L sub-frame header time: use the earlier part of the frame
-    // H sub-frame header time: use the later part of the frame
-    // This ensures strictly increasing timestamps: L_k < H_k < L_{k+1} < H_{k+1}
-    double L_time = cur_head_time;
-    double H_time = cur_head_time + pointcloud2_frame_duration_sec * 0.5;
-
-    // Normalise curvatures within each sub-frame so that point_time >= 0
-    auto normalise_subframe = [](PointCloudXYZI::Ptr &cloud) {
-      if (cloud->empty()) return;
-      float min_curv = cloud->points[0].curvature;
-      for (const auto &pt : cloud->points)
-        min_curv = std::min(min_curv, pt.curvature);
-      for (auto &pt : cloud->points)
-        pt.curvature -= min_curv;
+	    // Non-overlapping L/H updates: use the actual time range of each exposure.
+    // Curvature and reference time are rebuilt from the same point timestamps.
+    struct ExposureFrame
+    {
+      PointCloudXYZI::Ptr cloud;
+      std::vector<RoiPointTiming> *roi;
+      CurrentExposureType type;
+      double start;
+      double end;
     };
-
-    // Push L_k FIRST (R_{2k-1})
-    if (!L_cloud->empty())
+    std::vector<ExposureFrame> frames;
+    auto prepare_exposure = [&](const PointCloudXYZI::Ptr &cloud,
+                                const std::vector<double> &times,
+                                std::vector<RoiPointTiming> &roi,
+                                CurrentExposureType type) {
+      if (cloud->empty() || times.size() != cloud->size()) return;
+      if (!std::all_of(times.begin(), times.end(), [](double t) { return std::isfinite(t); })) return;
+      const auto bounds = std::minmax_element(times.begin(), times.end());
+      const double start = *bounds.first, end = *bounds.second;
+      for (std::size_t i = 0; i < cloud->size(); ++i)
+        cloud->points[i].curvature = static_cast<float>((times[i] - start) * 1000.0);
+      frames.push_back({cloud, &roi, type, start, end});
+    };
+    prepare_exposure(L_cloud, L_abs_times, L_roi_timing, CurrentExposureType::L_ONLY);
+    prepare_exposure(H_cloud, H_abs_times, H_roi_timing, CurrentExposureType::H_ONLY);
+    std::stable_sort(frames.begin(), frames.end(), [](const ExposureFrame &a, const ExposureFrame &b) {
+      return a.end < b.end;
+    });
+    for (const auto &frame : frames)
     {
-      normalise_subframe(L_cloud);
+      const bool valid = input_roi_timing_available && frame.roi->size() == frame.cloud->size();
       {
-	        std::lock_guard<std::mutex> lock(mtx_buffer);
-	        dropped_lidar_frames += pushLidarFrameToBuffer(L_cloud,
-	                                                       L_time,
-	                                                       std::numeric_limits<double>::quiet_NaN(),
-	                                                       CurrentExposureType::L_ONLY,
-	                                                       false,
-	                                                       0,
-	                                                       0,
-	                                                       0,
-	                                                       0,
-	                                                       0,
-	                                                       {},
-	                                                       L_roi_timing,
-	                                                       input_roi_timing_available && L_roi_timing.size() == L_cloud->points.size(),
-	                                                       true_roi_requested_for_mode,
-	                                                       0);
-	      }
-
-      if (!exposure_seq_composition_logged_ || exposure_seq_recon_index_ < 20)
-      {
-        RCLCPP_INFO(this->node->get_logger(),
-                    "EXPOSURE_SEQ_FRAME_COMPOSITION: seq_index=%d subframe=L_ONLY "
-                    "exposure_id=0 point_count=%zu header_time=%.6f",
-                    exposure_seq_recon_index_,
-                    L_cloud->size(), L_time);
+        std::lock_guard<std::mutex> lock(mtx_buffer);
+        dropped_lidar_frames += pushLidarFrameToBuffer(frame.cloud, frame.start, frame.end,
+            frame.type, false, 0, 0, 0, 0, 0, {}, *frame.roi, valid,
+            true_roi_requested_for_mode, fast_livo::deskew::SecondsToNanoseconds(frame.end));
       }
-      ++exposure_seq_recon_index_;
-    }
-
-    // Push H_k SECOND (R_{2k})
-    if (!H_cloud->empty())
-    {
-      normalise_subframe(H_cloud);
-      {
-	        std::lock_guard<std::mutex> lock(mtx_buffer);
-	        dropped_lidar_frames += pushLidarFrameToBuffer(H_cloud,
-	                                                       H_time,
-	                                                       std::numeric_limits<double>::quiet_NaN(),
-	                                                       CurrentExposureType::H_ONLY,
-	                                                       false,
-	                                                       0,
-	                                                       0,
-	                                                       0,
-	                                                       0,
-	                                                       0,
-	                                                       {},
-	                                                       H_roi_timing,
-	                                                       input_roi_timing_available && H_roi_timing.size() == H_cloud->points.size(),
-	                                                       true_roi_requested_for_mode,
-	                                                       0);
-	      }
-
       if (!exposure_seq_composition_logged_ || exposure_seq_recon_index_ < 20)
-      {
         RCLCPP_INFO(this->node->get_logger(),
-                    "EXPOSURE_SEQ_FRAME_COMPOSITION: seq_index=%d subframe=H_ONLY "
-                    "exposure_id=1 point_count=%zu header_time=%.6f",
-                    exposure_seq_recon_index_,
-                    H_cloud->size(), H_time);
-      }
+                    "EXPOSURE_SEQ_FRAME_COMPOSITION: seq_index=%d point_count=%zu start=%.9f end=%.9f",
+                    exposure_seq_recon_index_, frame.cloud->size(), frame.start, frame.end);
       ++exposure_seq_recon_index_;
     }
 
@@ -3531,7 +3523,7 @@ bool LIVMapper::sync_packages(LidarMeasureGroup &meas)
 	          !lid_frame_end_time_buffer_.empty() ? lid_frame_end_time_buffer_.front()
 	                                             : std::numeric_limits<double>::quiet_NaN();
 	      lidar_frame_end_time =
-	          (queued_is_interleaved && std::isfinite(queued_frame_end_time))
+	          std::isfinite(queued_frame_end_time)
 	              ? queued_frame_end_time
 	              : compute_scan_end_time(lidar_frame_beg_time, lidar_cloud);
 	      fast_livo::runtime::OnlyLioSyncInputs sync_inputs;
@@ -3685,7 +3677,7 @@ bool LIVMapper::sync_packages(LidarMeasureGroup &meas)
 	            !lid_frame_end_time_buffer_.empty() ? lid_frame_end_time_buffer_.back()
 	                                               : std::numeric_limits<double>::quiet_NaN();
 	        sync_inputs.newest_lidar_time =
-	            (back_is_interleaved && std::isfinite(back_frame_end_time))
+	            std::isfinite(back_frame_end_time)
 	                ? back_frame_end_time
 	                : compute_scan_end_time(lid_header_time_buffer.back(), lid_raw_data_buffer.back());
         sync_inputs.newest_imu_time = imu_msg_time(imu_buffer.back());
@@ -3880,7 +3872,7 @@ bool LIVMapper::sync_packages(LidarMeasureGroup &meas)
 	          !lid_frame_end_time_buffer_.empty() ? lid_frame_end_time_buffer_.front()
 	                                             : std::numeric_limits<double>::quiet_NaN();
 	      lidar_frame_end_time =
-	          (queued_is_interleaved && std::isfinite(queued_frame_end_time))
+	          std::isfinite(queued_frame_end_time)
 	              ? queued_frame_end_time
 	              : compute_scan_end_time(lidar_frame_beg_time, lidar_cloud); // calc lidar scan end time
 	      current_exposure_type_ =

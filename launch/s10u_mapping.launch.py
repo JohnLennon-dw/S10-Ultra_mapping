@@ -3,7 +3,7 @@
 
 import os
 from launch import LaunchDescription
-from launch.actions import DeclareLaunchArgument, TimerAction
+from launch.actions import DeclareLaunchArgument, TimerAction, OpaqueFunction
 from launch.conditions import IfCondition, UnlessCondition
 from launch.substitutions import LaunchConfiguration, PythonExpression
 from launch_ros.actions import Node
@@ -79,12 +79,15 @@ def generate_launch_description():
     enable_true_roi_time_compensation = LaunchConfiguration("enable_true_roi_time_compensation")
     camera_param_ready_delay = LaunchConfiguration("camera_param_ready_delay")
     effective_mode_params_file = PythonExpression([
-        "'", mode_params_file, "' if '", mode_params_file, "' != '' else '", default_params, "'"
+        "'", mode_params_file, "' if '", mode_params_file, "' != '' else '", params_file, "'"
     ])
 
-    def make_mapping_node(*, condition=None):
-        return Node(
-            condition=condition,
+    def make_mapping_node(context):
+        roi_override = enable_true_roi_time_compensation.perform(context).strip().lower()
+        if roi_override not in ('', 'true', 'false'):
+            raise ValueError('enable_true_roi_time_compensation must be true, false, or empty (YAML)')
+        optional_roi_params = [] if not roi_override else [{'enable_true_roi_time_compensation': roi_override == 'true'}]
+        return [Node(
             package=pkg_name,
             executable="fastlivo_mapping",
             name="laserMapping",
@@ -145,10 +148,9 @@ def generate_launch_description():
                     "interleaved_map_first_appearance_only": ParameterValue(interleaved_map_first_appearance_only, value_type=bool),
                     "interleaved_abort_on_timing_error": ParameterValue(interleaved_abort_on_timing_error, value_type=bool),
                     "interleaved_abort_on_double_deskew": ParameterValue(interleaved_abort_on_double_deskew, value_type=bool),
-                    "enable_true_roi_time_compensation": ParameterValue(enable_true_roi_time_compensation, value_type=bool),
                 },
-            ],
-        )
+            ] + optional_roi_params,
+        )]
 
     return LaunchDescription([
         DeclareLaunchArgument("rviz", default_value="true"),                # 不改算法启动方式的情况下，单独控制 RViz 开关。
@@ -206,7 +208,7 @@ def generate_launch_description():
         DeclareLaunchArgument("interleaved_map_first_appearance_only", default_value="true"), # 同一 segment 只允许首次入图。
         DeclareLaunchArgument("interleaved_abort_on_timing_error", default_value="true"), # reconstructed frame 时间 sanity fail 时丢弃该帧。
         DeclareLaunchArgument("interleaved_abort_on_double_deskew", default_value="true"), # raw-to-recon-ref 保护开关，当前仅日志约束。
-        DeclareLaunchArgument("enable_true_roi_time_compensation", default_value="false"), # 默认关闭；M1/M2/M4 strict ROI deskew smoke 显式开启。
+        DeclareLaunchArgument("enable_true_roi_time_compensation", default_value=""), # 空值遵循 YAML，显式 true/false 优先。
         DeclareLaunchArgument("camera_param_ready_delay", default_value="3.0"),          # Jetson 上 DDS 服务发现较慢；给黑板参数服务留出稳定可见时间。
 
         # 相机参数黑板。
@@ -226,9 +228,9 @@ def generate_launch_description():
         TimerAction(
             condition=IfCondition(load_camera_params),
             period=camera_param_ready_delay,
-            actions=[make_mapping_node()],
+            actions=[OpaqueFunction(function=make_mapping_node)],
         ),
-        make_mapping_node(condition=UnlessCondition(load_camera_params)),
+        OpaqueFunction(function=make_mapping_node, condition=UnlessCondition(load_camera_params)),
 
         Node(
             condition=IfCondition(use_rviz),
