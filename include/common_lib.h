@@ -69,6 +69,7 @@ struct MeasureGroup
   double vio_time;
   double lio_time;
   deque<sensor_msgs::msg::Imu::ConstSharedPtr> imu;
+  sensor_msgs::msg::Imu::ConstSharedPtr imu_right; // first raw sample after target, not consumed
   cv::Mat img;
   MeasureGroup()
   {
@@ -102,6 +103,7 @@ struct LidarMeasureGroup
   bool has_valid_roi_timing;
   bool true_roi_time_compensation_requested;
   bool roi_time_compensation_applied;
+  bool point_times_relative_to_propagation = false;
   std::int64_t reconstructed_reference_time_ns;
 
   LidarMeasureGroup()

@@ -1310,6 +1310,8 @@ void LIVMapper::initializeComponents(rclcpp::Node::SharedPtr &node)
   if (!exposure_estimate_en) p_imu->disable_exposure_est();
 
   slam_mode_ = (img_en && lidar_en) ? LIVO : imu_en ? ONLY_LIO : ONLY_LO;
+  if (enable_true_roi_time_compensation && paper_roi_undistortion_enabled_ && slam_mode_ != ONLY_LIO)
+    throw std::runtime_error("Strict ROI deskew currently requires LIO-only mode (ROI sidecar is not preserved by image cuts)");
 }
 
 void LIVMapper::initializeFiles() 
@@ -3480,7 +3482,9 @@ bool LIVMapper::sync_packages(LidarMeasureGroup &meas)
     {
       return frame_beg_time;
     }
-    return frame_beg_time + cloud->points.back().curvature / double(1000);
+    const auto latest = std::max_element(cloud->points.begin(), cloud->points.end(),
+        [](const PointType &a, const PointType &b) { return a.curvature < b.curvature; });
+    return frame_beg_time + latest->curvature / 1000.0;
   };
   const auto imu_msg_time = [](const sensor_msgs::msg::Imu::ConstSharedPtr &imu_msg) -> double
   {
@@ -3516,6 +3520,7 @@ bool LIVMapper::sync_packages(LidarMeasureGroup &meas)
       lidar_cloud = lid_raw_data_buffer.front();
       if (!lidar_cloud || lidar_cloud->points.size() <= 1)
       {
+        popLidarFrameFromBuffer();
         return false;
       }
 
@@ -3562,6 +3567,7 @@ bool LIVMapper::sync_packages(LidarMeasureGroup &meas)
         m.imu.push_back(imu_buffer.front());
         imu_buffer.pop_front();
       }
+      if (!imu_buffer.empty()) m.imu_right = imu_buffer.front();
 	      current_exposure_type_ =
 	          !lid_exposure_type_buffer_.empty() ? lid_exposure_type_buffer_.front() : CurrentExposureType::FULL_FRAME;
 	      current_lidar_frame_is_interleaved_ = queued_is_interleaved;
@@ -3600,6 +3606,7 @@ bool LIVMapper::sync_packages(LidarMeasureGroup &meas)
     meas.lidar_frame_beg_time = lidar_frame_beg_time;
     meas.lidar_frame_end_time = lidar_frame_end_time;
     meas.pcl_proc_cur = meas.lidar;
+    meas.point_times_relative_to_propagation = false;
     meas.lio_vio_flg = LIO; // process lidar topic, so timestamp should be lidar scan end.
     meas.roi_point_timing = std::move(lidar_roi_point_timing);
     meas.has_valid_roi_timing =
@@ -3608,6 +3615,7 @@ bool LIVMapper::sync_packages(LidarMeasureGroup &meas)
     meas.true_roi_time_compensation_requested = lidar_true_roi_time_compensation_requested;
     meas.roi_time_compensation_applied = false;
     meas.reconstructed_reference_time_ns = lidar_reference_time_ns;
+    meas.measures.clear();
     meas.measures.push_back(std::move(m));
     // ROS_INFO("ONlY HAS LiDAR and IMU, NO IMAGE!");
     lidar_pushed = false; // sync one whole lidar scan.
@@ -3728,6 +3736,7 @@ bool LIVMapper::sync_packages(LidarMeasureGroup &meas)
               shared_buffers_modified = true;
             }
 
+            if (!imu_buffer.empty()) m.imu_right = imu_buffer.front();
             queued_lidar_frame_count = lid_raw_data_buffer.size();
             while (!lid_raw_data_buffer.empty() && !lid_header_time_buffer.empty())
             {
@@ -3765,6 +3774,9 @@ bool LIVMapper::sync_packages(LidarMeasureGroup &meas)
         return false;
       }
 
+      meas.point_times_relative_to_propagation = true;
+      meas.true_roi_time_compensation_requested = false;
+      meas.roi_time_compensation_applied = false;
       *(meas.pcl_proc_cur) = *(meas.pcl_proc_next);
       PointCloudXYZI().swap(*meas.pcl_proc_next);
 
@@ -3795,6 +3807,7 @@ bool LIVMapper::sync_packages(LidarMeasureGroup &meas)
         }
       }
 
+      meas.measures.clear();
       meas.measures.push_back(std::move(m));
       meas.lio_vio_flg = LIO;
       // meas.last_lio_update_time = m.lio_time;
@@ -3832,7 +3845,7 @@ bool LIVMapper::sync_packages(LidarMeasureGroup &meas)
       meas.lio_vio_flg = VIO;
       // printf("[ Data Cut ] VIO \n");
       meas.measures.clear();
-      meas.measures.push_back(std::move(m));
+     meas.measures.push_back(std::move(m));
       lidar_pushed = false; // after VIO update, the _lidar_frame_end_time will be refresh.
       // printf("[ Data Cut ] VIO process time: %lf \n", omp_get_wtime() - t0);
       return true;
@@ -3890,6 +3903,7 @@ bool LIVMapper::sync_packages(LidarMeasureGroup &meas)
     m.lio_time = meas.lidar_frame_end_time;
     lidar_pushed = false; // sync one whole lidar scan.
     meas.lio_vio_flg = LO; // process lidar topic, so timestamp should be lidar scan end.
+    meas.measures.clear();
     meas.measures.push_back(std::move(m));
     return true;
     break;

@@ -78,6 +78,7 @@ private:
   PointCloudXYZI pcl_wait_proc;
   sensor_msgs::msg::Imu::ConstSharedPtr last_imu;
   PointCloudXYZI::Ptr cur_pcl_un_;
+  // Absolute-time trajectory knots, including a bounded history for overlapping scans.
   vector<Pose6D> IMUpose;
   M3D Lid_rot_to_IMU;
   V3D Lid_offset_to_IMU;
@@ -85,7 +86,7 @@ private:
   V3D mean_gyr;
   V3D angvel_last;
   V3D acc_s_last;
-  double last_prop_end_time;
+  double last_prop_end_time = 0.0;
   double time_last_scan;
   int init_iter_num = 1, MAX_INI_COUNT = 20;
   bool b_first_frame = true;

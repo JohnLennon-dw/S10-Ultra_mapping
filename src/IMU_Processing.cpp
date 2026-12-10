@@ -63,6 +63,9 @@ void ImuProcess::Reset()
   mean_acc = V3D(0, 0, -1.0);
   mean_gyr = V3D(0, 0, 0);
   angvel_last = Zero3d;
+  acc_s_last = Zero3d;
+  last_prop_end_time = 0.0;
+  imu_time_init = false;
   imu_need_init = true;
   init_iter_num = 1;
   IMUpose.clear();
@@ -168,7 +171,9 @@ void ImuProcess::IMU_init(const MeasureGroup &meas, StatesGroup &state_inout, in
     N++;
   }
   IMU_mean_acc_norm = mean_acc.norm();
-  state_inout.gravity = -mean_acc / mean_acc.norm() * G_m_s2;
+  if (!std::isfinite(IMU_mean_acc_norm) || IMU_mean_acc_norm < 1e-8 || !mean_gyr.allFinite())
+    throw std::runtime_error("Invalid IMU initialization measurements");
+  state_inout.gravity = -mean_acc / IMU_mean_acc_norm * G_m_s2;
   state_inout.rot_end = Eye3d; // Exp(mean_acc.cross(V3D(0, 0, -1 / scale_gravity)));
   state_inout.bias_g = Zero3d; // mean_gyr;
 
@@ -178,6 +183,7 @@ void ImuProcess::IMU_init(const MeasureGroup &meas, StatesGroup &state_inout, in
 void ImuProcess::Forward_without_imu(LidarMeasureGroup &meas, StatesGroup &state_inout, PointCloudXYZI &pcl_out)
 {
   pcl_out = *(meas.lidar);
+  if (pcl_out.empty()) return;
   /*** sort point clouds by offset time ***/
   const double &pcl_beg_time = meas.lidar_frame_beg_time;
   sort(pcl_out.points.begin(), pcl_out.points.end(), time_list);
@@ -283,458 +289,218 @@ void ImuProcess::UndistortPclByRoiTiming(LidarMeasureGroup &lidar_meas,
 
 void ImuProcess::UndistortPcl(LidarMeasureGroup &lidar_meas, StatesGroup &state_inout, PointCloudXYZI &pcl_out)
 {
-  double t0 = omp_get_wtime();
-  pcl_out.clear();
-  const M3D state_rot_before_undistort = state_inout.rot_end;
-  const V3D state_pos_before_undistort = state_inout.pos_end;
-  const V3D state_vel_before_undistort = state_inout.vel_end;
-  /*** add the imu of the last frame-tail to the of current frame-head ***/
-  MeasureGroup &meas = lidar_meas.measures.back();
-  // cout<<"meas.imu.size: "<<meas.imu.size()<<endl;
-  auto v_imu = meas.imu;
-  v_imu.push_front(last_imu);
-  const double &imu_beg_time = stamp2Sec(v_imu.front()->header.stamp);
-  const double &imu_end_time = stamp2Sec(v_imu.back()->header.stamp);
-  const double prop_beg_time = last_prop_end_time;
-  // printf("[ IMU ] undistort input size: %zu \n", lidar_meas.pcl_proc_cur->points.size());
-  // printf("[ IMU ] IMU data sequence size: %zu \n", meas.imu.size());
-  // printf("[ IMU ] lidar_scan_index_now: %d \n", lidar_meas.lidar_scan_index_now);
+  constexpr double kTimeTolerance = 1e-6; // rounding only, not sensor-clock correction
+  constexpr double kMaxImuGap = 0.05;      // 10 periods at nominal 200 Hz
+  constexpr double kHistorySeconds = 0.5; // bounded predicted trajectory, not a smoother
+  const MeasureGroup &meas = lidar_meas.measures.back();
+  const double begin = last_prop_end_time;
+  const double end = lidar_meas.lio_vio_flg == LIO ? meas.lio_time : meas.vio_time;
+  if (lidar_meas.lio_vio_flg == LIO) pcl_out.clear();
+  if (!std::isfinite(begin) || !std::isfinite(end) || end < begin - kTimeTolerance)
+    throw std::runtime_error("Non-monotonic IMU propagation target");
 
-  const double prop_end_time = lidar_meas.lio_vio_flg == LIO ? meas.lio_time : meas.vio_time;
-
-  /*** cut lidar point based on the propagation-start time and required
-   * propagation-end time ***/
-  // const double pcl_offset_time = (prop_end_time -
-  // lidar_meas.lidar_frame_beg_time) * 1000.; // the offset time w.r.t scan
-  // start time auto pcl_it = lidar_meas.pcl_proc_cur->points.begin() +
-  // lidar_meas.lidar_scan_index_now; auto pcl_it_end =
-  // lidar_meas.lidar->points.end(); printf("[ IMU ] pcl_it->curvature: %lf
-  // pcl_offset_time: %lf \n", pcl_it->curvature, pcl_offset_time); while
-  // (pcl_it != pcl_it_end && pcl_it->curvature <= pcl_offset_time)
-  // {
-  //   pcl_wait_proc.push_back(*pcl_it);
-  //   pcl_it++;
-  //   lidar_meas.lidar_scan_index_now++;
-  // }
-
-  // cout<<"pcl_out.size(): "<<pcl_out.size()<<endl;
-  // cout<<"pcl_offset_time:  "<<pcl_offset_time<<"pcl_it->curvature:
-  // "<<pcl_it->curvature<<endl;
-  // cout<<"lidar_meas.lidar_scan_index_now:"<<lidar_meas.lidar_scan_index_now<<endl;
-
-  // printf("[ IMU ] last propagation end time: %lf \n", lidar_meas.last_lio_update_time);
-  if (lidar_meas.lio_vio_flg == LIO)
+  auto raw = meas.imu;
+  if (last_imu) raw.push_front(last_imu);
+  if (meas.imu_right) raw.push_back(meas.imu_right);
+  const auto stamp = [](const sensor_msgs::msg::Imu::ConstSharedPtr &p) {
+    return stamp2Sec(p->header.stamp);
+  };
+  const auto gyro = [](const sensor_msgs::msg::Imu::ConstSharedPtr &p) {
+    return V3D(p->angular_velocity.x, p->angular_velocity.y, p->angular_velocity.z);
+  };
+  const auto accel = [](const sensor_msgs::msg::Imu::ConstSharedPtr &p) {
+    return V3D(p->linear_acceleration.x, p->linear_acceleration.y, p->linear_acceleration.z);
+  };
+  for (std::size_t i = 0; i < raw.size(); ++i)
   {
-    pcl_wait_proc.resize(lidar_meas.pcl_proc_cur->points.size());
-    pcl_wait_proc = *(lidar_meas.pcl_proc_cur);
-    lidar_meas.lidar_scan_index_now = 0;
-    IMUpose.push_back(set_pose6d(0.0, acc_s_last, angvel_last, state_inout.vel_end, state_inout.pos_end, state_inout.rot_end));
+    if (!raw[i] || !std::isfinite(stamp(raw[i])) || !gyro(raw[i]).allFinite() || !accel(raw[i]).allFinite())
+      throw std::runtime_error("Invalid IMU sample");
+    if (i && stamp(raw[i]) < stamp(raw[i-1]))
+      throw std::runtime_error("Out-of-order IMU samples in propagation");
   }
+  raw.erase(std::unique(raw.begin(), raw.end(), [&](const auto &a, const auto &b) {
+    return stamp(a) == stamp(b);
+  }), raw.end());
+  if (end > begin + kTimeTolerance &&
+      (raw.size() < 2 || stamp(raw.front()) > begin + kTimeTolerance ||
+       stamp(raw.back()) < end - kTimeTolerance))
+    throw std::runtime_error("IMU samples do not bracket propagation interval");
 
-  double point_time_min_sec = 0.0;
-  double point_time_max_sec = 0.0;
-  if (!pcl_wait_proc.points.empty())
+  // Preflight coverage and gaps before modifying the filter state.
+  double covered = begin;
+  for (std::size_t i = 1; i < raw.size(); ++i)
   {
-    auto point_time_minmax = std::minmax_element(
-        pcl_wait_proc.points.begin(),
-        pcl_wait_proc.points.end(),
-        [](const PointType &lhs, const PointType &rhs) { return lhs.curvature < rhs.curvature; });
-    point_time_min_sec = point_time_minmax.first->curvature / 1000.0;
-    point_time_max_sec = point_time_minmax.second->curvature / 1000.0;
+    const double t0 = stamp(raw[i-1]), t1 = stamp(raw[i]);
+    const double a = std::max(begin, t0), b = std::min(end, t1);
+    if (b <= a) continue;
+    if (a > covered + kTimeTolerance || t1 - t0 > kMaxImuGap)
+      throw std::runtime_error("IMU gap inside propagation interval");
+    covered = b;
   }
+  if (end > covered + kTimeTolerance)
+    throw std::runtime_error("Incomplete IMU propagation coverage");
 
-  // printf("[ IMU ] pcl_wait_proc size: %zu \n", pcl_wait_proc.points.size());
+  StatesGroup next = state_inout;
+  M3D R = next.rot_end;
+  V3D p = next.pos_end, v = next.vel_end;
+  V3D a_world = acc_s_last, w = angvel_last;
 
-  // sort(pcl_out.points.begin(), pcl_out.points.end(), time_list);
-  // lidar_meas.debug_show();
-  // cout<<"UndistortPcl [ IMU ]: Process lidar from "<<prop_beg_time<<" to
-  // "<<prop_end_time<<", " \
-  //          <<meas.imu.size()<<" imu msgs from "<<imu_beg_time<<" to
-  //          "<<imu_end_time<<endl;
-  // cout<<"[ IMU ]: point size: "<<lidar_meas.lidar->points.size()<<endl;
-
-  /*** Initialize IMU pose ***/
-  // IMUpose.clear();
-
-  /*** forward propagation at each imu point ***/
-  V3D acc_imu(acc_s_last), angvel_avr(angvel_last), acc_avr, vel_imu(state_inout.vel_end), pos_imu(state_inout.pos_end);
-  // cout << "[ IMU ] input state: " << state_inout.vel_end.transpose() << " " << state_inout.pos_end.transpose() << endl;
-  M3D R_imu(state_inout.rot_end);
-  MD(DIM_STATE, DIM_STATE) F_x, cov_w;
-  double dt, dt_all = 0.0;
-  double offs_t;
-  // double imu_time;
-  double tau;
-  if (!imu_time_init)
+  // Re-anchor the previous predicted trajectory to the most recent corrected state.
+  // This is a local relative-motion approximation, not a fixed-lag posterior smoother.
+  if (!IMUpose.empty())
   {
-    // imu_time = stamp2Sec(v_imu.front()->header.stamp) - first_lidar_time;
-    // tau = 1.0 / (0.25 * sin(2 * CV_PI * 0.5 * imu_time) + 0.75);
-    tau = 1.0;
-    imu_time_init = true;
+    const auto &anchor = IMUpose.back();
+    if (std::abs(anchor.offset_time - begin) > kTimeTolerance)
+      throw std::runtime_error("IMU trajectory anchor mismatch");
+    M3D old_R; old_R << MAT_FROM_ARRAY(anchor.rot);
+    V3D old_p, old_v;
+    old_p << VEC_FROM_ARRAY(anchor.pos);
+    old_v << VEC_FROM_ARRAY(anchor.vel);
+    const M3D correction = R * old_R.transpose();
+    const V3D dv = v - correction * old_v;
+    for (auto &knot : IMUpose)
+    {
+      M3D kr; kr << MAT_FROM_ARRAY(knot.rot);
+      V3D kp, kv, ka, kw;
+      kp << VEC_FROM_ARRAY(knot.pos);
+      kv << VEC_FROM_ARRAY(knot.vel);
+      ka << VEC_FROM_ARRAY(knot.acc);
+      kw << VEC_FROM_ARRAY(knot.gyr);
+      const M3D corrected_R = correction * kr;
+      const V3D corrected_p = p + correction * (kp - old_p) + dv * (knot.offset_time - begin);
+      const V3D corrected_v = correction * kv + dv;
+      const V3D corrected_a = correction * ka;
+      knot = set_pose6d(knot.offset_time, corrected_a, kw, corrected_v, corrected_p, corrected_R);
+    }
   }
   else
   {
-    tau = state_inout.inv_expo_time;
-    // RCLCPP_ERROR_STREAM(rclcpp::get_logger(""),"tau: %.6f !!!!!!", tau);
+    IMUpose.push_back(set_pose6d(begin, a_world, w, v, p, R));
   }
-  // state_inout.cov(6, 6) = 0.01;
-  // RCLCPP_ERROR_STREAM(rclcpp::get_logger(""),"lidar_meas.lio_vio_flg");
-  // cout<<"lidar_meas.lio_vio_flg: "<<lidar_meas.lio_vio_flg<<endl;
-  switch (lidar_meas.lio_vio_flg)
+  if (!imu_time_init)
   {
-  case LIO:
-  case VIO:
-    dt = 0;
-    for (int i = 0; i < v_imu.size() - 1; i++)
-    {
-      auto head = v_imu[i];
-      auto tail = v_imu[i + 1];
-
-      if (stamp2Sec(tail->header.stamp) < prop_beg_time) continue;
-
-      angvel_avr << 0.5 * (head->angular_velocity.x + tail->angular_velocity.x), 0.5 * (head->angular_velocity.y + tail->angular_velocity.y),
-          0.5 * (head->angular_velocity.z + tail->angular_velocity.z);
-
-      // angvel_avr<<tail->angular_velocity.x, tail->angular_velocity.y,
-      // tail->angular_velocity.z;
-
-      acc_avr << 0.5 * (head->linear_acceleration.x + tail->linear_acceleration.x), 0.5 * (head->linear_acceleration.y + tail->linear_acceleration.y),
-          0.5 * (head->linear_acceleration.z + tail->linear_acceleration.z);
-
-      // cout<<"angvel_avr: "<<angvel_avr.transpose()<<endl;
-      // cout<<"acc_avr: "<<acc_avr.transpose()<<endl;
-
-      // #ifdef DEBUG_PRINT
-      fout_imu << setw(10) << stamp2Sec(head->header.stamp) - first_lidar_time << " " << angvel_avr.transpose() << " " << acc_avr.transpose() << endl;
-      // #endif
-
-      // imu_time = stamp2Sec(head->header.stamp) - first_lidar_time;
-
-      angvel_avr -= state_inout.bias_g;
-      acc_avr = acc_avr * G_m_s2 / mean_acc.norm() - state_inout.bias_a;
-
-      if (stamp2Sec(head->header.stamp) < prop_beg_time)
-      {
-        // printf("00 \n");
-        dt = stamp2Sec(tail->header.stamp) - last_prop_end_time;
-        offs_t = stamp2Sec(tail->header.stamp) - prop_beg_time;
-      }
-      else if (i != v_imu.size() - 2)
-      {
-        // printf("11 \n");
-        dt = stamp2Sec(tail->header.stamp) - stamp2Sec(head->header.stamp);
-        offs_t = stamp2Sec(tail->header.stamp) - prop_beg_time;
-      }
-      else
-      {
-        // printf("22 \n");
-        dt = prop_end_time - stamp2Sec(head->header.stamp);
-        offs_t = prop_end_time - prop_beg_time;
-      }
-
-      dt_all += dt;
-      // printf("[ LIO Propagation ] dt: %lf \n", dt);
-
-      /* covariance propagation */
-      M3D acc_avr_skew;
-      M3D Exp_f = Exp(angvel_avr, dt);
-      acc_avr_skew << SKEW_SYM_MATRX(acc_avr);
-
-      F_x.setIdentity();
-      cov_w.setZero();
-
-      F_x.block<3, 3>(0, 0) = Exp(angvel_avr, -dt);
-      if (ba_bg_est_en) F_x.block<3, 3>(0, 10) = -Eye3d * dt;
-      // F_x.block<3,3>(3,0)  = R_imu * off_vel_skew * dt;
-      F_x.block<3, 3>(3, 7) = Eye3d * dt;
-      F_x.block<3, 3>(7, 0) = -R_imu * acc_avr_skew * dt;
-      if (ba_bg_est_en) F_x.block<3, 3>(7, 13) = -R_imu * dt;
-      if (gravity_est_en) F_x.block<3, 3>(7, 16) = Eye3d * dt;
-
-      // tau = 1.0 / (0.25 * sin(2 * CV_PI * 0.5 * imu_time) + 0.75);
-      // F_x(6,6) = 0.25 * 2 * CV_PI * 0.5 * cos(2 * CV_PI * 0.5 * imu_time) * (-tau*tau); F_x(18,18) = 0.00001;
-      if (exposure_estimate_en) cov_w(6, 6) = cov_inv_expo * dt * dt;
-      cov_w.block<3, 3>(0, 0).diagonal() = cov_gyr * dt * dt;
-      cov_w.block<3, 3>(7, 7) = R_imu * cov_acc.asDiagonal() * R_imu.transpose() * dt * dt;
-      cov_w.block<3, 3>(10, 10).diagonal() = cov_bias_gyr * dt * dt; // bias gyro covariance
-      cov_w.block<3, 3>(13, 13).diagonal() = cov_bias_acc * dt * dt; // bias acc covariance
-
-      state_inout.cov = F_x * state_inout.cov * F_x.transpose() + cov_w;
-      // state_inout.cov.block<18,18>(0,0) = F_x.block<18,18>(0,0) *
-      // state_inout.cov.block<18,18>(0,0) * F_x.block<18,18>(0,0).transpose() +
-      // cov_w.block<18,18>(0,0);
-
-      // tau = tau + 0.25 * 2 * CV_PI * 0.5 * cos(2 * CV_PI * 0.5 * imu_time) *
-      // (-tau*tau) * dt;
-
-      // tau = 1.0 / (0.25 * sin(2 * CV_PI * 0.5 * imu_time) + 0.75);
-
-      /* propogation of IMU attitude */
-      R_imu = R_imu * Exp_f;
-
-      /* Specific acceleration (global frame) of IMU */
-      acc_imu = R_imu * acc_avr + state_inout.gravity;
-
-      /* propogation of IMU */
-      pos_imu = pos_imu + vel_imu * dt + 0.5 * acc_imu * dt * dt;
-
-      /* velocity of IMU */
-      vel_imu = vel_imu + acc_imu * dt;
-
-      /* save the poses at each IMU measurements */
-      angvel_last = angvel_avr;
-      acc_s_last = acc_imu;
-
-      // cout<<setw(20)<<"offset_t: "<<offs_t<<"stamp2Sec(tail->header.stamp):
-      // "<<stamp2Sec(tail->header.stamp)<<endl; printf("[ LIO Propagation ]
-      // offs_t: %lf \n", offs_t);
-      IMUpose.push_back(set_pose6d(offs_t, acc_imu, angvel_avr, vel_imu, pos_imu, R_imu));
-    }
-
-    // unbiased_gyr = V3D(IMUpose.back().gyr[0], IMUpose.back().gyr[1], IMUpose.back().gyr[2]);
-    // cout<<"prop end - start: "<<prop_end_time - prop_beg_time<<" dt_all: "<<dt_all<<endl;
-    lidar_meas.last_lio_update_time = prop_end_time;
-    // dt = prop_end_time - imu_end_time;
-    // printf("[ LIO Propagation ] dt: %lf \n", dt);
-    break;
+    next.inv_expo_time = 1.0;
+    imu_time_init = true;
   }
 
-  state_inout.vel_end = vel_imu;
-  state_inout.rot_end = R_imu;
-  state_inout.pos_end = pos_imu;
-  state_inout.inv_expo_time = tau;
-
-  /*** calculated the pos and attitude prediction at the frame-end ***/
-  // if (imu_end_time>prop_beg_time)
-  // {
-  //   double note = prop_end_time > imu_end_time ? 1.0 : -1.0;
-  //   dt = note * (prop_end_time - imu_end_time);
-  //   state_inout.vel_end = vel_imu + note * acc_imu * dt;
-  //   state_inout.rot_end = R_imu * Exp(V3D(note * angvel_avr), dt);
-  //   state_inout.pos_end = pos_imu + note * vel_imu * dt + note * 0.5 *
-  //   acc_imu * dt * dt;
-  // }
-  // else
-  // {
-  //   double note = prop_end_time > prop_beg_time ? 1.0 : -1.0;
-  //   dt = note * (prop_end_time - prop_beg_time);
-  //   state_inout.vel_end = vel_imu + note * acc_imu * dt;
-  //   state_inout.rot_end = R_imu * Exp(V3D(note * angvel_avr), dt);
-  //   state_inout.pos_end = pos_imu + note * vel_imu * dt + note * 0.5 *
-  //   acc_imu * dt * dt;
-  // }
-
-  // cout<<"[ Propagation ] output state: "<<state_inout.vel_end.transpose() <<
-  // state_inout.pos_end.transpose()<<endl;
-
-  last_imu = v_imu.back();
-  last_prop_end_time = prop_end_time;
-
-  double t1 = omp_get_wtime();
-
-  // auto pos_liD_e = state_inout.pos_end + state_inout.rot_end *
-  // Lid_offset_to_IMU; auto R_liD_e   = state_inout.rot_end * Lidar_R_to_IMU;
-
-  // cout<<"[ IMU ]: vel "<<state_inout.vel_end.transpose()<<" pos
-  // "<<state_inout.pos_end.transpose()<<"
-  // ba"<<state_inout.bias_a.transpose()<<" bg
-  // "<<state_inout.bias_g.transpose()<<endl; cout<<"propagated cov:
-  // "<<state_inout.cov.diagonal().transpose()<<endl;
-
-  //   cout<<"UndistortPcl Time:";
-  //   for (auto it = IMUpose.begin(); it != IMUpose.end(); ++it) {
-  //     cout<<it->offset_time<<" ";
-  //   }
-  //   cout<<endl<<"UndistortPcl size:"<<IMUpose.size()<<endl;
-  //   cout<<"Undistorted pcl_out.size: "<<pcl_out.size()
-  //          <<"lidar_meas.size: "<<lidar_meas.lidar->points.size()<<endl;
-  if (pcl_wait_proc.points.size() < 1) return;
-
-  /*** undistort each lidar point (backward propagation), ONLY working for LIO
-   * update ***/
-  if (lidar_meas.lio_vio_flg == LIO)
+  for (std::size_t i = 1; i < raw.size(); ++i)
   {
-    if (lidar_meas.true_roi_time_compensation_requested)
+    const auto &head = raw[i-1];
+    const auto &tail = raw[i];
+    const double t0 = stamp(head), t1 = stamp(tail);
+    const double ta = std::max(begin, t0), tb = std::min(end, t1);
+    if (tb <= ta) continue;
+    const double dt = tb - ta;
+    const double alpha = ((ta - t0) + (tb - t0)) / (2.0 * (t1 - t0));
+    w = (1.0 - alpha) * gyro(head) + alpha * gyro(tail) - next.bias_g;
+    const V3D acc_body = ((1.0 - alpha) * accel(head) + alpha * accel(tail)) *
+                         G_m_s2 / IMU_mean_acc_norm - next.bias_a;
+    M3D acc_skew; acc_skew << SKEW_SYM_MATRX(acc_body);
+    MD(DIM_STATE, DIM_STATE) F = MD(DIM_STATE, DIM_STATE)::Identity();
+    MD(DIM_STATE, DIM_STATE) Q = MD(DIM_STATE, DIM_STATE)::Zero();
+    F.block<3,3>(0,0) = Exp(w, -dt);
+    if (ba_bg_est_en) F.block<3,3>(0,10) = -Eye3d * dt;
+    F.block<3,3>(3,7) = Eye3d * dt;
+    F.block<3,3>(7,0) = -R * acc_skew * dt;
+    if (ba_bg_est_en) F.block<3,3>(7,13) = -R * dt;
+    if (gravity_est_en) F.block<3,3>(7,16) = Eye3d * dt;
+    if (exposure_estimate_en) Q(6,6) = cov_inv_expo * dt * dt;
+    Q.block<3,3>(0,0).diagonal() = cov_gyr * dt * dt;
+    Q.block<3,3>(7,7) = R * cov_acc.asDiagonal() * R.transpose() * dt * dt;
+    Q.block<3,3>(10,10).diagonal() = cov_bias_gyr * dt * dt;
+    Q.block<3,3>(13,13).diagonal() = cov_bias_acc * dt * dt;
+    next.cov = (F * next.cov * F.transpose() + Q).eval();
+    // Preserve the inherited nominal propagation/noise convention, but use the
+    // same interval input for the trajectory interpolation and filter prediction.
+    R = (R * Exp(w, dt)).eval();
+    a_world = R * acc_body + next.gravity;
+    p += v * dt + 0.5 * a_world * dt * dt;
+    v += a_world * dt;
+    IMUpose.push_back(set_pose6d(tb, a_world, w, v, p, R));
+    if (fout_imu.is_open())
+      fout_imu << stamp(head) - first_lidar_time << " " << w.transpose() << " " << acc_body.transpose() << '\n';
+  }
+  next.rot_end = R;
+  next.pos_end = p;
+  next.vel_end = v;
+  next.cov = (0.5 * (next.cov + next.cov.transpose())).eval();
+  if (!R.allFinite() || !p.allFinite() || !v.allFinite() || !next.cov.allFinite())
+    throw std::runtime_error("Non-finite IMU propagation result");
+  state_inout = next;
+  last_prop_end_time = end;
+  lidar_meas.last_lio_update_time = end;
+  for (const auto &sample : raw)
+    if (stamp(sample) <= end) last_imu = sample;
+  angvel_last = w;
+  acc_s_last = a_world;
+
+  // Keep one knot before the history cutoff for interpolation at the boundary.
+  auto cutoff = std::lower_bound(IMUpose.begin(), IMUpose.end(), end - kHistorySeconds,
+      [](const Pose6D &k, double t) { return k.offset_time < t; });
+  if (cutoff != IMUpose.begin()) --cutoff;
+  IMUpose.erase(IMUpose.begin(), cutoff);
+
+  if (lidar_meas.lio_vio_flg != LIO) return;
+  if (!lidar_meas.pcl_proc_cur || lidar_meas.pcl_proc_cur->empty()) return;
+  const bool roi = lidar_meas.true_roi_time_compensation_requested;
+  if (roi && lidar_meas.reconstructed_reference_time_ns != 0 &&
+      std::abs(fast_livo::deskew::NanosecondsToSeconds(lidar_meas.reconstructed_reference_time_ns) - end) > kTimeTolerance)
+    throw std::runtime_error("ROI reference time disagrees with propagation target");
+
+  const auto &points = lidar_meas.pcl_proc_cur->points;
+  const auto point_time = [&](std::size_t i) {
+    if (roi)
+      return fast_livo::deskew::NanosecondsToSeconds(lidar_meas.roi_point_timing[i].point_absolute_time_ns);
+    return (lidar_meas.point_times_relative_to_propagation ? begin : lidar_meas.lidar_frame_beg_time)
+           + static_cast<double>(points[i].curvature) / 1000.0;
+  };
+  // Reject a scan rather than silently extrapolating outside the available trajectory.
+  for (std::size_t i = 0; i < points.size(); ++i)
+  {
+    const double t = point_time(i);
+    if (!std::isfinite(t) || t < IMUpose.front().offset_time - kTimeTolerance ||
+        t > IMUpose.back().offset_time + kTimeTolerance)
     {
-      if (IMUpose.empty())
-      {
-        RCLCPP_ERROR(rclcpp::get_logger("imu_processing"),
-                     "TRUE_ROI_DESKEW_REQUIRED_METADATA_MISSING: IMU pose buffer is empty after propagation.");
-        throw std::runtime_error("TRUE_ROI_DESKEW_REQUIRED_METADATA_MISSING: empty IMU pose buffer");
-      }
-      if (lidar_meas.reconstructed_reference_time_ns == 0)
-      {
-        lidar_meas.reconstructed_reference_time_ns =
-            fast_livo::deskew::SecondsToNanoseconds(prop_end_time);
-      }
-
-      M3D extR_Ri(Lid_rot_to_IMU.transpose() * state_inout.rot_end.transpose());
-      V3D exrR_extT(Lid_rot_to_IMU.transpose() * Lid_offset_to_IMU);
-      double max_point_offset_m = 0.0;
-      double max_point_dt_sec = 0.0;
-
-      for (std::size_t point_index = 0; point_index < pcl_wait_proc.points.size(); ++point_index)
-      {
-        PointType &point = pcl_wait_proc.points[point_index];
-        const auto &point_timing = lidar_meas.roi_point_timing[point_index];
-        const double point_offset_from_prop_beg =
-            fast_livo::deskew::NanosecondsToSeconds(point_timing.point_absolute_time_ns) - prop_beg_time;
-
-        auto pose_iter = std::upper_bound(
-            IMUpose.begin(),
-            IMUpose.end(),
-            point_offset_from_prop_beg,
-            [](const double offset, const Pose6D &pose) { return offset < pose.offset_time; });
-        if (pose_iter != IMUpose.begin())
-        {
-          --pose_iter;
-        }
-        auto &head = *pose_iter;
-
-        R_imu << MAT_FROM_ARRAY(head.rot);
-        acc_imu << VEC_FROM_ARRAY(head.acc);
-        vel_imu << VEC_FROM_ARRAY(head.vel);
-        pos_imu << VEC_FROM_ARRAY(head.pos);
-        angvel_avr << VEC_FROM_ARRAY(head.gyr);
-
-        dt = point_offset_from_prop_beg - head.offset_time;
-        M3D R_i(R_imu * Exp(angvel_avr, dt));
-        V3D T_ei(pos_imu + vel_imu * dt + 0.5 * acc_imu * dt * dt - state_inout.pos_end);
-
-        V3D P_i(point.x, point.y, point.z);
-        V3D P_compensate =
-            (extR_Ri * (R_i * (Lid_rot_to_IMU * P_i + Lid_offset_to_IMU) + T_ei) - exrR_extT);
-        max_point_offset_m = std::max(max_point_offset_m, (P_compensate - P_i).norm());
-        max_point_dt_sec = std::max(max_point_dt_sec, std::abs(dt));
-
-        point.x = P_compensate(0);
-        point.y = P_compensate(1);
-        point.z = P_compensate(2);
-      }
-
-      pcl_out = pcl_wait_proc;
-      pcl_wait_proc.clear();
-      IMUpose.clear();
-      lidar_meas.roi_time_compensation_applied = true;
-
-      const auto roi_summary =
-          fast_livo::deskew::SummarizeRoiTiming(lidar_meas.roi_point_timing,
-                                                lidar_meas.reconstructed_reference_time_ns);
-      RCLCPP_INFO(rclcpp::get_logger("imu_processing"),
-                  "TRUE_ROI_DESKEW_ACTIVE=1 ROI_TIMING_VALID=1 ROI_COMPENSATED_POINT_COUNT=%zu "
-                  "ROI_COMPENSATED_GROUP_COUNT=%zu ROI_REFERENCE_TIME_NS=%ld "
-                  "ROI_MIN_ABS_TIME_OFFSET_NS=%ld ROI_MAX_ABS_TIME_OFFSET_NS=%ld "
-                  "BASE_COORDINATE_DESKEW_AFTER_ROI=0 DOUBLE_DESKEW_GUARD=PASS",
-                  roi_summary.point_count,
-                  roi_summary.group_count,
-                  lidar_meas.reconstructed_reference_time_ns,
-                  roi_summary.min_reference_offset_ns,
-                  roi_summary.max_reference_offset_ns);
-
-      if (undistort_diagnostics_enabled)
-      {
-        M3D delta_rot = state_rot_before_undistort.transpose() * state_inout.rot_end;
-        const double rotation_delta_deg = Log(delta_rot).norm() * 180.0 / M_PI;
-        const double position_delta_m = (state_inout.pos_end - state_pos_before_undistort).norm();
-        const double velocity_delta_mps = (state_inout.vel_end - state_vel_before_undistort).norm();
-        RCLCPP_INFO(rclcpp::get_logger("imu_processing"),
-                    "[TrueRoiUndistortDiag] imu_span=%.6f s, prop_span=%.6f s, points=%zu, "
-                    "rot_delta=%.3f deg, pos_delta=%.4f m, vel_delta=%.4f m/s, "
-                    "max_point_offset=%.4f m, max_pose_dt=%.6f s",
-                    imu_end_time - imu_beg_time,
-                    prop_end_time - prop_beg_time,
-                    pcl_out.points.size(),
-                    rotation_delta_deg,
-                    position_delta_m,
-                    velocity_delta_mps,
-                    max_point_offset_m,
-                    max_point_dt_sec);
-      }
+      RCLCPP_WARN(rclcpp::get_logger("imu_processing"),
+                  "Dropping scan: point time %.9f outside trajectory [%.9f, %.9f]",
+                  t, IMUpose.front().offset_time, IMUpose.back().offset_time);
       return;
     }
-
-    auto it_pcl = pcl_wait_proc.points.end() - 1;
-    M3D extR_Ri(Lid_rot_to_IMU.transpose() * state_inout.rot_end.transpose());
-    V3D exrR_extT(Lid_rot_to_IMU.transpose() * Lid_offset_to_IMU);
-    double max_point_offset_m = 0.0;
-    double max_point_dt_sec = 0.0;
-    for (auto it_kp = IMUpose.end() - 1; it_kp != IMUpose.begin(); it_kp--)
-    {
-      auto head = it_kp - 1;
-      auto tail = it_kp;
-      R_imu << MAT_FROM_ARRAY(head->rot);
-      acc_imu << VEC_FROM_ARRAY(head->acc);
-      // cout<<"head imu acc: "<<acc_imu.transpose()<<endl;
-      vel_imu << VEC_FROM_ARRAY(head->vel);
-      pos_imu << VEC_FROM_ARRAY(head->pos);
-      angvel_avr << VEC_FROM_ARRAY(head->gyr);
-
-      // printf("head->offset_time: %lf \n", head->offset_time);
-      // printf("it_pcl->curvature: %lf pt dt: %lf \n", it_pcl->curvature,
-      // it_pcl->curvature / double(1000) - head->offset_time);
-
-      for (; it_pcl->curvature / double(1000) > head->offset_time; it_pcl--)
-      {
-        dt = it_pcl->curvature / double(1000) - head->offset_time;
-
-        /* Transform to the 'end' frame */
-        M3D R_i(R_imu * Exp(angvel_avr, dt));
-        V3D T_ei(pos_imu + vel_imu * dt + 0.5 * acc_imu * dt * dt - state_inout.pos_end);
-
-        V3D P_i(it_pcl->x, it_pcl->y, it_pcl->z);
-        // V3D P_compensate = Lid_rot_to_IMU.transpose() *
-        // (state_inout.rot_end.transpose() * (R_i * (Lid_rot_to_IMU * P_i +
-        // Lid_offset_to_IMU) + T_ei) - Lid_offset_to_IMU);
-        V3D P_compensate = (extR_Ri * (R_i * (Lid_rot_to_IMU * P_i + Lid_offset_to_IMU) + T_ei) - exrR_extT);
-        max_point_offset_m = std::max(max_point_offset_m, (P_compensate - P_i).norm());
-        max_point_dt_sec = std::max(max_point_dt_sec, dt);
-
-        /// save Undistorted points and their rotation
-        it_pcl->x = P_compensate(0);
-        it_pcl->y = P_compensate(1);
-        it_pcl->z = P_compensate(2);
-
-        if (it_pcl == pcl_wait_proc.points.begin()) break;
-      }
-    }
-    pcl_out = pcl_wait_proc;
-    pcl_wait_proc.clear();
-    IMUpose.clear();
-
-    if (undistort_diagnostics_enabled)
-    {
-      M3D delta_rot = state_rot_before_undistort.transpose() * state_inout.rot_end;
-      const double rotation_delta_deg =
-          Log(delta_rot).norm() * 180.0 / M_PI;
-      const double position_delta_m = (state_inout.pos_end - state_pos_before_undistort).norm();
-      const double velocity_delta_mps = (state_inout.vel_end - state_vel_before_undistort).norm();
-      const bool trigger = rotation_delta_deg >= undistort_trigger_rotation_deg ||
-                           max_point_offset_m >= undistort_trigger_point_offset_m;
-      const auto now = std::chrono::steady_clock::now();
-      const bool interval_elapsed =
-          !undistort_diag_log_initialized ||
-          std::chrono::duration_cast<std::chrono::milliseconds>(now - last_undistort_diag_log_time).count() >=
-              undistort_diagnostics_log_interval_ms;
-      if (trigger && interval_elapsed)
-      {
-        undistort_diag_log_initialized = true;
-        last_undistort_diag_log_time = now;
-        RCLCPP_WARN(rclcpp::get_logger("imu_processing"),
-                    "[UndistortDiag] imu_span=%.6f s, prop_span=%.6f s, point_span=%.6f s, points=%zu, "
-                    "rot_delta=%.3f deg, pos_delta=%.4f m, vel_delta=%.4f m/s, max_point_offset=%.4f m, max_point_dt=%.6f s",
-                    imu_end_time - imu_beg_time,
-                    prop_end_time - prop_beg_time,
-                    point_time_max_sec - point_time_min_sec,
-                    pcl_out.points.size(),
-                    rotation_delta_deg,
-                    position_delta_m,
-                    velocity_delta_mps,
-                    max_point_offset_m,
-                    max_point_dt_sec);
-      }
-    }
   }
-  // printf("[ IMU ] time forward: %lf, backward: %lf.\n", t1 - t0, omp_get_wtime() - t1);
+
+  pcl_out = *lidar_meas.pcl_proc_cur;
+  const M3D reference_R = Lid_rot_to_IMU.transpose() * R.transpose();
+  const V3D reference_T = Lid_rot_to_IMU.transpose() * Lid_offset_to_IMU;
+  for (std::size_t i = 0; i < pcl_out.size(); ++i)
+  {
+    const double t = std::clamp(point_time(i), IMUpose.front().offset_time, IMUpose.back().offset_time);
+    auto right = std::upper_bound(IMUpose.begin(), IMUpose.end(), t,
+        [](double time, const Pose6D &k) { return time < k.offset_time; });
+    const auto &left = right == IMUpose.begin() ? IMUpose.front() : *(right - 1);
+    M3D Ri; Ri << MAT_FROM_ARRAY(left.rot);
+    V3D pi, vi; pi << VEC_FROM_ARRAY(left.pos); vi << VEC_FROM_ARRAY(left.vel);
+    if (right != IMUpose.end())
+    {
+      V3D wi, ai; wi << VEC_FROM_ARRAY(right->gyr); ai << VEC_FROM_ARRAY(right->acc);
+      const double dt = t - left.offset_time;
+      Ri = (Ri * Exp(wi, dt)).eval();
+      pi += vi * dt + 0.5 * ai * dt * dt;
+    }
+    auto &point = pcl_out.points[i];
+    const V3D input(point.x, point.y, point.z);
+    const V3D output = reference_R * (Ri * (Lid_rot_to_IMU * input + Lid_offset_to_IMU) + pi - p) - reference_T;
+    if (!output.allFinite())
+    {
+      pcl_out.clear();
+      return;
+    }
+    point.x = output.x(); point.y = output.y(); point.z = output.z();
+  }
+  lidar_meas.roi_time_compensation_applied = roi;
+  if (roi && undistort_diagnostics_enabled)
+    RCLCPP_INFO(rclcpp::get_logger("imu_processing"),
+                "ROI deskew: %zu points, reference %.9f, trajectory knots %zu",
+                pcl_out.size(), end, IMUpose.size());
 }
 
 void ImuProcess::Process2(LidarMeasureGroup &lidar_meas, StatesGroup &stat, PointCloudXYZI::Ptr cur_pcl_un_)
@@ -753,9 +519,8 @@ void ImuProcess::Process2(LidarMeasureGroup &lidar_meas, StatesGroup &stat, Poin
   if (imu_need_init)
   {
     double pcl_end_time = lidar_meas.lio_vio_flg == LIO ? meas.lio_time : meas.vio_time;
-    // lidar_meas.last_lio_update_time = pcl_end_time;
-
-    if (meas.imu.empty()) { return; };
+    cur_pcl_un_->clear();
+    if (meas.imu.empty()) { return; }
     /// The very first lidar frame
     IMU_init(meas, stat, init_iter_num);
 
@@ -767,6 +532,9 @@ void ImuProcess::Process2(LidarMeasureGroup &lidar_meas, StatesGroup &stat, Poin
     {
       // cov_acc *= pow(G_m_s2 / mean_acc.norm(), 2);
       imu_need_init = false;
+      last_prop_end_time = pcl_end_time;
+      lidar_meas.last_lio_update_time = pcl_end_time;
+      IMUpose.clear();
       if (log_startup_status)
       {
         RCLCPP_INFO(rclcpp::get_logger(""), "IMU Initials: Gravity: %.4f %.4f %.4f %.4f; acc covarience: "
