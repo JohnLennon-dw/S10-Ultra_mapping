@@ -1,0 +1,361 @@
+diff --git a/vikit_common/CMakeLists.txt b/vikit_common/CMakeLists.txt
+index 830b48b..c911e03 100644
+--- a/vikit_common/CMakeLists.txt
++++ b/vikit_common/CMakeLists.txt
+@@ -1,47 +1,51 @@
+-SET(PROJECT_NAME vikit_common)
+-PROJECT(${PROJECT_NAME})
+-CMAKE_MINIMUM_REQUIRED (VERSION 3.0)
+-SET(CMAKE_BUILD_TYPE Release) # Release, RelWithDebInfo
+-SET(CMAKE_VERBOSE_MAKEFILE OFF)
+-SET(CMAKE_MODULE_PATH ${CMAKE_MODULE_PATH} "${PROJECT_SOURCE_DIR}/CMakeModules/")
+-SET(USE_ROS False) # Set False if you want to build this package without Catkin
+-
+-# Set build flags. Set IS_ARM on odroid board as environment variable
+-SET(CMAKE_CXX_FLAGS "-Wall -D_LINUX -D_REENTRANT -march=native -Wno-unused-variable -Wno-unused-but-set-variable -Wno-unknown-pragmas")
+-IF(DEFINED ENV{ARM_ARCHITECTURE})
+-  SET(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -mfpu=neon -march=armv8-a")
+-ELSE()
+-  SET(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -mmmx -msse -msse -msse2 -msse3 -mssse3")
+-ENDIF()
++cmake_minimum_required(VERSION 3.10)
++project(vikit_common)
++
++if(NOT CMAKE_BUILD_TYPE)
++  set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
++endif()
++set(CMAKE_VERBOSE_MAKEFILE OFF)
++set(CMAKE_MODULE_PATH ${CMAKE_MODULE_PATH} "${PROJECT_SOURCE_DIR}/CMakeModules/")
++set(USE_ROS False) # Set False if you want to build this package without Catkin
++set(CMAKE_CXX_STANDARD 11)
++set(CMAKE_CXX_STANDARD_REQUIRED ON)
++set(CMAKE_CXX_EXTENSIONS OFF)
++option(VIKIT_COMMON_ENABLE_NATIVE_ARCH "Enable native CPU tuning for vikit_common." OFF)
++
++set(VIKIT_COMMON_COMPILE_OPTIONS
++  -Wall
++  -Wno-unused-variable
++  -Wno-unused-but-set-variable
++  -Wno-unknown-pragmas
++)
++set(VIKIT_COMMON_RELEASE_COMPILE_OPTIONS
++  -O3
++  -fsee
++  -fomit-frame-pointer
++  -fno-signed-zeros
++  -fno-math-errno
++  -funroll-loops
++)
++
+ message("Current CPU archtecture: ${CMAKE_SYSTEM_PROCESSOR}")
+-if(CMAKE_SYSTEM_PROCESSOR MATCHES "(x86)|(X86)|(amd64)|(AMD64)" )
+-  SET(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -mmmx -msse -msse -msse2 -msse3 -mssse3")
++if(VIKIT_COMMON_ENABLE_NATIVE_ARCH)
++  if(CMAKE_SYSTEM_PROCESSOR MATCHES "(x86)|(X86)|(amd64)|(AMD64)")
++    list(APPEND VIKIT_COMMON_COMPILE_OPTIONS -march=native -mtune=native)
++    message("vikit_common native tuning enabled for x86")
++  elseif(DEFINED ENV{ARM_ARCHITECTURE})
++    list(APPEND VIKIT_COMMON_COMPILE_OPTIONS -march=armv8-a -mfpu=neon)
++    message("vikit_common native tuning enabled for ARM")
++  endif()
+ else()
+-  SET(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -march=armv8-a")
++  message("vikit_common native tuning disabled")
+ endif()
+ 
+-IF(CMAKE_COMPILER_IS_GNUCC)
+-  SET(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -std=c++0x")
+-ELSE()
+-  SET(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -std=c++11")
+-ENDIF()
+-SET(CMAKE_CXX_FLAGS_RELEASE "${CMAKE_CXX_FLAGS} -O3 -fsee -fomit-frame-pointer -fno-signed-zeros -fno-math-errno -funroll-loops")
+-
+ # Add plain cmake packages 
+ FIND_PACKAGE(OpenCV REQUIRED)
+ FIND_PACKAGE(Eigen REQUIRED)
+ FIND_PACKAGE(Sophus REQUIRED)
+ FIND_PACKAGE(fmt REQUIRED)
+ 
+-# Include dirs
+-INCLUDE_DIRECTORIES(
+-  include
+-  ${Eigen_INCLUDE_DIRS}
+-  ${OpenCV_INCLUDE_DIRS}
+-  ${Sophus_INCLUDE_DIRS}
+-  fmt
+-)
+-
+ IF(USE_ROS)
+   FIND_PACKAGE(catkin REQUIRED COMPONENTS roscpp cmake_modules)
+   LIST(APPEND INCLUDE_DIRECTORIES ${catkin_INCLUDE_DIRS})
+@@ -52,8 +56,6 @@ IF(USE_ROS)
+     LIBRARIES ${PROJECT_NAME}
+   )
+ ELSE()
+-  SET(EXECUTABLE_OUTPUT_PATH ${PROJECT_SOURCE_DIR}/bin)
+-  SET(LIBRARY_OUTPUT_PATH ${PROJECT_SOURCE_DIR}/lib)
+ ENDIF()
+ 
+ # Set Sourcefiles
+@@ -72,9 +74,22 @@ LIST(APPEND SOURCEFILES src/atan_camera.cpp
+ 
+ # Create vikit library
+ ADD_LIBRARY(${PROJECT_NAME} SHARED ${SOURCEFILES})
++target_compile_features(${PROJECT_NAME} PUBLIC cxx_std_11)
++target_compile_definitions(${PROJECT_NAME} PUBLIC _LINUX _REENTRANT)
++target_compile_options(${PROJECT_NAME} PRIVATE
++  ${VIKIT_COMMON_COMPILE_OPTIONS}
++  $<$<CONFIG:Release>:${VIKIT_COMMON_RELEASE_COMPILE_OPTIONS}>
++)
++target_include_directories(${PROJECT_NAME} PUBLIC
++  $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
++  $<INSTALL_INTERFACE:include>
++  ${Eigen_INCLUDE_DIRS}
++  ${OpenCV_INCLUDE_DIRS}
++  ${Sophus_INCLUDE_DIRS}
++)
+ TARGET_LINK_LIBRARIES(${PROJECT_NAME}
+   ${OpenCV_LIBS}
+-  ${Sophus_LIBRARIES}
++  Sophus::Sophus
+   fmt::fmt)
+ 
+ IF(USE_ROS)
+@@ -95,16 +110,39 @@ TARGET_LINK_LIBRARIES(test_vk_common_patch_score ${PROJECT_NAME} ${OpenCV_LIBS})
+ ################################################################################
+ # Create the vikit_commonConfig.cmake file for other cmake projects.
+ IF(NOT USE_ROS)
+-  # In CMake 3.6 and later, reading the LOCATION property from a target is no longer allowed.
+-  # GET_TARGET_PROPERTY( FULL_LIBRARY_NAME ${PROJECT_NAME} LOCATION )
+-  set(VIKIT_COMMON_LOCATION $<TARGET_FILE:vikit_common>)
+-  SET(vikit_common_LIBRARIES ${FULL_LIBRARY_NAME} )
+-  SET(vikit_common_LIBRARY_DIR ${PROJECT_BINARY_DIR} )
+-  SET(vikit_common_INCLUDE_DIR "${PROJECT_SOURCE_DIR}/include")
++  set(VIKIT_COMMON_TARGETS_FILE "${PROJECT_NAME}Targets.cmake")
++  export(TARGETS ${PROJECT_NAME}
++    FILE "${CMAKE_CURRENT_BINARY_DIR}/${VIKIT_COMMON_TARGETS_FILE}"
++  )
++
++  set(VIKIT_COMMON_CONFIG_SOURCE_DIR "${PROJECT_SOURCE_DIR}")
++  set(VIKIT_COMMON_CONFIG_DIR "${PROJECT_BINARY_DIR}")
++  set(VIKIT_COMMON_CONFIG_INCLUDE_DIR "${PROJECT_SOURCE_DIR}/include")
++  set(VIKIT_COMMON_CONFIG_LIBRARY_DIR "${PROJECT_BINARY_DIR}")
++  set(VIKIT_COMMON_CONFIG_TARGETS_FILE "\${CMAKE_CURRENT_LIST_DIR}/${VIKIT_COMMON_TARGETS_FILE}")
+   CONFIGURE_FILE( ${CMAKE_CURRENT_SOURCE_DIR}/vikit_commonConfig.cmake.in
+       ${CMAKE_CURRENT_BINARY_DIR}/vikit_commonConfig.cmake @ONLY IMMEDIATE )
++
++  set(VIKIT_COMMON_CONFIG_SOURCE_DIR "")
++  set(VIKIT_COMMON_CONFIG_DIR "\${CMAKE_CURRENT_LIST_DIR}")
++  set(VIKIT_COMMON_CONFIG_INCLUDE_DIR "${CMAKE_INSTALL_PREFIX}/include")
++  set(VIKIT_COMMON_CONFIG_LIBRARY_DIR "${CMAKE_INSTALL_PREFIX}/lib")
++  set(VIKIT_COMMON_CONFIG_TARGETS_FILE "\${CMAKE_CURRENT_LIST_DIR}/${VIKIT_COMMON_TARGETS_FILE}")
++  CONFIGURE_FILE( ${CMAKE_CURRENT_SOURCE_DIR}/vikit_commonConfig.cmake.in
++      ${CMAKE_CURRENT_BINARY_DIR}/vikit_commonConfig-install.cmake @ONLY IMMEDIATE )
+   export( PACKAGE vikit_common )
+ 
+   INSTALL(DIRECTORY include/vikit DESTINATION ${CMAKE_INSTALL_PREFIX}/include FILES_MATCHING PATTERN "*.h" )
+-  INSTALL(TARGETS ${PROJECT_NAME} DESTINATION ${CMAKE_INSTALL_PREFIX}/lib )
+-ENDIF()
+\ No newline at end of file
++  INSTALL(TARGETS ${PROJECT_NAME}
++    EXPORT ${PROJECT_NAME}Targets
++    DESTINATION ${CMAKE_INSTALL_PREFIX}/lib
++  )
++  INSTALL(EXPORT ${PROJECT_NAME}Targets
++    FILE ${VIKIT_COMMON_TARGETS_FILE}
++    DESTINATION ${CMAKE_INSTALL_PREFIX}/share/${PROJECT_NAME}/cmake
++  )
++  INSTALL(FILES ${CMAKE_CURRENT_BINARY_DIR}/vikit_commonConfig-install.cmake
++    DESTINATION ${CMAKE_INSTALL_PREFIX}/share/${PROJECT_NAME}/cmake
++    RENAME vikit_commonConfig.cmake
++  )
++ENDIF()
+diff --git a/vikit_common/vikit_commonConfig.cmake.in b/vikit_common/vikit_commonConfig.cmake.in
+index 2d7af57..ab73e4f 100644
+--- a/vikit_common/vikit_commonConfig.cmake.in
++++ b/vikit_common/vikit_commonConfig.cmake.in
+@@ -1,17 +1,20 @@
+ #######################################################
+ # vikit_common source dir
+-set( vikit_common_SOURCE_DIR "@CMAKE_CURRENT_SOURCE_DIR@")
++set( vikit_common_SOURCE_DIR "@VIKIT_COMMON_CONFIG_SOURCE_DIR@")
+ 
+ #######################################################
+ # vikit_common build dir
+-set( vikit_common_DIR "@CMAKE_CURRENT_BINARY_DIR@")
++set( vikit_common_DIR "@VIKIT_COMMON_CONFIG_DIR@")
+ 
+ #######################################################
+-set( vikit_common_INCLUDE_DIR  "@vikit_common_INCLUDE_DIR@" )
+-set( vikit_common_INCLUDE_DIRS "@vikit_common_INCLUDE_DIR@" )
++include("@VIKIT_COMMON_CONFIG_TARGETS_FILE@")
+ 
+-set( vikit_common_LIBRARIES    "@vikit_common_LIBRARIES@" )
+-set( vikit_common_LIBRARY      "@vikit_common_LIBRARIES@" )
++set( vikit_common_TARGETS      "vikit_common" )
++set( vikit_common_INCLUDE_DIR  "@VIKIT_COMMON_CONFIG_INCLUDE_DIR@" )
++set( vikit_common_INCLUDE_DIRS "@VIKIT_COMMON_CONFIG_INCLUDE_DIR@" )
+ 
+-set( vikit_common_LIBRARY_DIR  "@vikit_common_LIBRARY_DIR@" )
+-set( vikit_common_LIBRARY_DIRS "@vikit_common_LIBRARY_DIR@" )
++set( vikit_common_LIBRARIES    "vikit_common" )
++set( vikit_common_LIBRARY      "vikit_common" )
++
++set( vikit_common_LIBRARY_DIR  "@VIKIT_COMMON_CONFIG_LIBRARY_DIR@" )
++set( vikit_common_LIBRARY_DIRS "@VIKIT_COMMON_CONFIG_LIBRARY_DIR@" )
+diff --git a/vikit_ros/CMakeLists.txt b/vikit_ros/CMakeLists.txt
+index 06f7a64..ad273b6 100644
+--- a/vikit_ros/CMakeLists.txt
++++ b/vikit_ros/CMakeLists.txt
+@@ -2,44 +2,35 @@ cmake_minimum_required(VERSION 3.5)
+ project(vikit_ros)
+ 
+ if(NOT CMAKE_BUILD_TYPE)
+-  set(CMAKE_BUILD_TYPE Release)
++  set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
+ endif()
+ 
+-add_compile_options(-std=c++17)
+-set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -std=c++17 -O3")
+-add_definitions(-DROOT_DIR=\"${CMAKE_CURRENT_SOURCE_DIR}/\")
+-set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -fexceptions")
+ set(CMAKE_CXX_STANDARD 17)
+ set(CMAKE_CXX_STANDARD_REQUIRED ON)
+ set(CMAKE_CXX_EXTENSIONS OFF)
+-set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -std=c++17 -pthread -fexceptions")
+ set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+ 
++set(VIKIT_ROS_COMPILE_DEFINITIONS ROOT_DIR="${CMAKE_CURRENT_SOURCE_DIR}/")
++
+ message("Current CPU architecture: ${CMAKE_SYSTEM_PROCESSOR}")
+ if(CMAKE_SYSTEM_PROCESSOR MATCHES "(x86)|(X86)|(amd64)|(AMD64)")
+   include(ProcessorCount)
+   ProcessorCount(N)
+   message("Processor number: ${N}")
+   if(N GREATER 4)
+-      add_definitions(-DMP_EN)
+-      add_definitions(-DMP_PROC_NUM=3)
++      list(APPEND VIKIT_ROS_COMPILE_DEFINITIONS MP_EN MP_PROC_NUM=3)
+       message("Cores for MP: 3")
+   elseif(N GREATER 3)
+-      add_definitions(-DMP_EN)
+-      add_definitions(-DMP_PROC_NUM=2)
++      list(APPEND VIKIT_ROS_COMPILE_DEFINITIONS MP_EN MP_PROC_NUM=2)
+       message("Cores for MP: 2")
+   else()
+-      add_definitions(-DMP_PROC_NUM=1)
++      list(APPEND VIKIT_ROS_COMPILE_DEFINITIONS MP_PROC_NUM=1)
+   endif()
+ else()
+-  add_definitions(-DMP_PROC_NUM=1)
++  list(APPEND VIKIT_ROS_COMPILE_DEFINITIONS MP_PROC_NUM=1)
+ endif()
+ 
+ find_package(OpenMP QUIET)
+-if(OpenMP_FOUND)
+-  set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} ${OpenMP_CXX_FLAGS}")
+-  set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} ${OpenMP_C_FLAGS}")
+-endif()
+ 
+ # Find packages
+ find_package(ament_cmake REQUIRED)
+@@ -73,18 +64,27 @@ list(APPEND SOURCEFILES
+ )
+ 
+ add_library(${PROJECT_NAME} SHARED ${SOURCEFILES})
+-# Modify target_include_directories to include the project directory directly
++target_compile_features(${PROJECT_NAME} PUBLIC cxx_std_17)
++target_compile_definitions(${PROJECT_NAME} PRIVATE ${VIKIT_ROS_COMPILE_DEFINITIONS})
++target_compile_options(${PROJECT_NAME} PRIVATE $<$<CONFIG:Release>:-O3>)
+ target_include_directories(${PROJECT_NAME} PUBLIC
+   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+   $<INSTALL_INTERFACE:include>
+-  ${CMAKE_CURRENT_SOURCE_DIR}  # Add this line to include the project root directory
+   ${Sophus_INCLUDE_DIRS}
+   ${OpenCV_INCLUDE_DIRS}
+ )
++target_include_directories(${PROJECT_NAME} PRIVATE
++  ${CMAKE_CURRENT_SOURCE_DIR}
++)
+ 
+ target_link_libraries(${PROJECT_NAME}
+-  ${cpp_typesupport_target}
++  ${vikit_common_LIBRARIES}
++  ${OpenCV_LIBRARIES}
++  Sophus::Sophus
+ )
++if(OpenMP_CXX_FOUND)
++  target_link_libraries(${PROJECT_NAME} OpenMP::OpenMP_CXX)
++endif()
+ 
+ ament_target_dependencies(${PROJECT_NAME} ${dependencies})
+ 
+@@ -96,12 +96,16 @@ install(DIRECTORY include/
+ 
+ # Install library
+ install(TARGETS ${PROJECT_NAME}
+-  EXPORT ${PROJECT_NAME}
++  EXPORT export_${PROJECT_NAME}
+   ARCHIVE DESTINATION lib
+   LIBRARY DESTINATION lib
+   RUNTIME DESTINATION bin
+   INCLUDES DESTINATION include
+ )
++install(EXPORT export_${PROJECT_NAME}
++  DESTINATION share/${PROJECT_NAME}/cmake
++  FILE export_${PROJECT_NAME}.cmake
++)
+ 
+ # Export the include directory for the project
+ set_target_properties(${PROJECT_NAME} PROPERTIES
+@@ -110,5 +114,7 @@ set_target_properties(${PROJECT_NAME} PROPERTIES
+ 
+ # Ensure the include directory is correctly set for downstream packages
+ ament_export_include_directories(include)
++ament_export_libraries(${PROJECT_NAME})
++ament_export_targets(export_${PROJECT_NAME} HAS_LIBRARY_TARGET)
+ 
+-ament_package()
+\ No newline at end of file
++ament_package()
+diff --git a/vikit_ros/include/vikit/params_helper.h b/vikit_ros/include/vikit/params_helper.h
+index 9e12931..fcfc222 100644
+--- a/vikit_ros/include/vikit/params_helper.h
++++ b/vikit_ros/include/vikit/params_helper.h
+@@ -113,8 +113,10 @@ T getRemoteParam(const rclcpp::Node::SharedPtr &nh, const std::string& remote_no
+     // Use SyncParametersClient for high performance cross-node access
+     try {
+         auto parameters_client = std::make_shared<rclcpp::SyncParametersClient>(nh, remote_node_name);
+-        // Wait briefly for the service to be available
+-        if (parameters_client->wait_for_service(std::chrono::milliseconds(100))) {
++        // A newly started ROS 2 process needs time to discover the remote
++        // parameter service. Jetson-class targets can exceed 100 ms while the
++        // sensor driver is streaming, so allow a bounded startup wait.
++        if (parameters_client->wait_for_service(std::chrono::seconds(2))) {
+             auto values = parameters_client->get_parameters({param_name});
+             if (!values.empty() && values[0].get_type() != rclcpp::ParameterType::PARAMETER_NOT_SET) {
+                 return values[0].get_value<T>();
+diff --git a/vikit_ros/src/camera_loader.cpp b/vikit_ros/src/camera_loader.cpp
+index f6fbf71..2890410 100644
+--- a/vikit_ros/src/camera_loader.cpp
++++ b/vikit_ros/src/camera_loader.cpp
+@@ -34,7 +34,8 @@ bool loadFromRosNs(const rclcpp::Node::SharedPtr & nh, const std::string& ns, vk
+         getRemoteParam<double>(nh, ns, "cam_d0", 0.0),
+         getRemoteParam<double>(nh, ns, "cam_d1", 0.0),
+         getRemoteParam<double>(nh, ns, "cam_d2", 0.0),
+-        getRemoteParam<double>(nh, ns, "cam_d3", 0.0));
++        getRemoteParam<double>(nh, ns, "cam_d3", 0.0),
++        getRemoteParam<double>(nh, ns, "cam_d4", 0.0));
+   }
+   else if(cam_model == "EquidistantCamera")
+   {
+@@ -128,7 +129,8 @@ bool loadFromRosNs(const rclcpp::Node::SharedPtr & nh, const std::string& ns, st
+           getParam<double>(nh, ns+"/cam_d0", 0.0),
+           getParam<double>(nh, ns+"/cam_d1", 0.0),
+           getParam<double>(nh, ns+"/cam_d2", 0.0),
+-          getParam<double>(nh, ns+"/cam_d3", 0.0)));
++          getParam<double>(nh, ns+"/cam_d3", 0.0),
++          getParam<double>(nh, ns+"/cam_d4", 0.0)));
+     }
+     else 
+     {
