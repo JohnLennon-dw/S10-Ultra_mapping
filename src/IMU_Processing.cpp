@@ -11,10 +11,12 @@ which is included as part of this source code package.
 */
 
 #include "IMU_Processing.h"
+#include "fast_livo/deskew/roi_timing.h"
 #include <rcpputils/asserts.hpp>
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <stdexcept>
 
 const bool time_list(PointType &x, PointType &y) { return (x.curvature < y.curvature); }
 
@@ -258,6 +260,26 @@ void ImuProcess::Forward_without_imu(LidarMeasureGroup &meas, StatesGroup &state
   }
 }
 
+
+void ImuProcess::UndistortPclByRoiTiming(LidarMeasureGroup &lidar_meas,
+                                         StatesGroup &state_inout,
+                                         PointCloudXYZI &pcl_out)
+{
+  std::string invalid_reason;
+  if (!lidar_meas.has_valid_roi_timing ||
+      !fast_livo::deskew::ValidateRoiTiming(lidar_meas.roi_point_timing,
+                                            lidar_meas.pcl_proc_cur ? lidar_meas.pcl_proc_cur->points.size() : 0,
+                                            &invalid_reason))
+  {
+    RCLCPP_ERROR(rclcpp::get_logger("imu_processing"),
+                 "TRUE_ROI_DESKEW_REQUIRED_METADATA_MISSING: %s point_count=%zu timing_count=%zu",
+                 invalid_reason.c_str(),
+                 lidar_meas.pcl_proc_cur ? lidar_meas.pcl_proc_cur->points.size() : 0,
+                 lidar_meas.roi_point_timing.size());
+    throw std::runtime_error("TRUE_ROI_DESKEW_REQUIRED_METADATA_MISSING: " + invalid_reason);
+  }
+  UndistortPcl(lidar_meas, state_inout, pcl_out);
+}
 
 void ImuProcess::UndistortPcl(LidarMeasureGroup &lidar_meas, StatesGroup &state_inout, PointCloudXYZI &pcl_out)
 {
@@ -532,6 +554,105 @@ void ImuProcess::UndistortPcl(LidarMeasureGroup &lidar_meas, StatesGroup &state_
    * update ***/
   if (lidar_meas.lio_vio_flg == LIO)
   {
+    if (lidar_meas.true_roi_time_compensation_requested)
+    {
+      if (IMUpose.empty())
+      {
+        RCLCPP_ERROR(rclcpp::get_logger("imu_processing"),
+                     "TRUE_ROI_DESKEW_REQUIRED_METADATA_MISSING: IMU pose buffer is empty after propagation.");
+        throw std::runtime_error("TRUE_ROI_DESKEW_REQUIRED_METADATA_MISSING: empty IMU pose buffer");
+      }
+      if (lidar_meas.reconstructed_reference_time_ns == 0)
+      {
+        lidar_meas.reconstructed_reference_time_ns =
+            fast_livo::deskew::SecondsToNanoseconds(prop_end_time);
+      }
+
+      M3D extR_Ri(Lid_rot_to_IMU.transpose() * state_inout.rot_end.transpose());
+      V3D exrR_extT(Lid_rot_to_IMU.transpose() * Lid_offset_to_IMU);
+      double max_point_offset_m = 0.0;
+      double max_point_dt_sec = 0.0;
+
+      for (std::size_t point_index = 0; point_index < pcl_wait_proc.points.size(); ++point_index)
+      {
+        PointType &point = pcl_wait_proc.points[point_index];
+        const auto &point_timing = lidar_meas.roi_point_timing[point_index];
+        const double point_offset_from_prop_beg =
+            fast_livo::deskew::NanosecondsToSeconds(point_timing.point_absolute_time_ns) - prop_beg_time;
+
+        auto pose_iter = std::upper_bound(
+            IMUpose.begin(),
+            IMUpose.end(),
+            point_offset_from_prop_beg,
+            [](const double offset, const Pose6D &pose) { return offset < pose.offset_time; });
+        if (pose_iter != IMUpose.begin())
+        {
+          --pose_iter;
+        }
+        auto &head = *pose_iter;
+
+        R_imu << MAT_FROM_ARRAY(head.rot);
+        acc_imu << VEC_FROM_ARRAY(head.acc);
+        vel_imu << VEC_FROM_ARRAY(head.vel);
+        pos_imu << VEC_FROM_ARRAY(head.pos);
+        angvel_avr << VEC_FROM_ARRAY(head.gyr);
+
+        dt = point_offset_from_prop_beg - head.offset_time;
+        M3D R_i(R_imu * Exp(angvel_avr, dt));
+        V3D T_ei(pos_imu + vel_imu * dt + 0.5 * acc_imu * dt * dt - state_inout.pos_end);
+
+        V3D P_i(point.x, point.y, point.z);
+        V3D P_compensate =
+            (extR_Ri * (R_i * (Lid_rot_to_IMU * P_i + Lid_offset_to_IMU) + T_ei) - exrR_extT);
+        max_point_offset_m = std::max(max_point_offset_m, (P_compensate - P_i).norm());
+        max_point_dt_sec = std::max(max_point_dt_sec, std::abs(dt));
+
+        point.x = P_compensate(0);
+        point.y = P_compensate(1);
+        point.z = P_compensate(2);
+      }
+
+      pcl_out = pcl_wait_proc;
+      pcl_wait_proc.clear();
+      IMUpose.clear();
+      lidar_meas.roi_time_compensation_applied = true;
+
+      const auto roi_summary =
+          fast_livo::deskew::SummarizeRoiTiming(lidar_meas.roi_point_timing,
+                                                lidar_meas.reconstructed_reference_time_ns);
+      RCLCPP_INFO(rclcpp::get_logger("imu_processing"),
+                  "TRUE_ROI_DESKEW_ACTIVE=1 ROI_TIMING_VALID=1 ROI_COMPENSATED_POINT_COUNT=%zu "
+                  "ROI_COMPENSATED_GROUP_COUNT=%zu ROI_REFERENCE_TIME_NS=%ld "
+                  "ROI_MIN_ABS_TIME_OFFSET_NS=%ld ROI_MAX_ABS_TIME_OFFSET_NS=%ld "
+                  "BASE_COORDINATE_DESKEW_AFTER_ROI=0 DOUBLE_DESKEW_GUARD=PASS",
+                  roi_summary.point_count,
+                  roi_summary.group_count,
+                  lidar_meas.reconstructed_reference_time_ns,
+                  roi_summary.min_reference_offset_ns,
+                  roi_summary.max_reference_offset_ns);
+
+      if (undistort_diagnostics_enabled)
+      {
+        M3D delta_rot = state_rot_before_undistort.transpose() * state_inout.rot_end;
+        const double rotation_delta_deg = Log(delta_rot).norm() * 180.0 / M_PI;
+        const double position_delta_m = (state_inout.pos_end - state_pos_before_undistort).norm();
+        const double velocity_delta_mps = (state_inout.vel_end - state_vel_before_undistort).norm();
+        RCLCPP_INFO(rclcpp::get_logger("imu_processing"),
+                    "[TrueRoiUndistortDiag] imu_span=%.6f s, prop_span=%.6f s, points=%zu, "
+                    "rot_delta=%.3f deg, pos_delta=%.4f m, vel_delta=%.4f m/s, "
+                    "max_point_offset=%.4f m, max_pose_dt=%.6f s",
+                    imu_end_time - imu_beg_time,
+                    prop_end_time - prop_beg_time,
+                    pcl_out.points.size(),
+                    rotation_delta_deg,
+                    position_delta_m,
+                    velocity_delta_mps,
+                    max_point_offset_m,
+                    max_point_dt_sec);
+      }
+      return;
+    }
+
     auto it_pcl = pcl_wait_proc.points.end() - 1;
     M3D extR_Ri(Lid_rot_to_IMU.transpose() * state_inout.rot_end.transpose());
     V3D exrR_extT(Lid_rot_to_IMU.transpose() * Lid_offset_to_IMU);
@@ -662,6 +783,13 @@ void ImuProcess::Process2(LidarMeasureGroup &lidar_meas, StatesGroup &stat, Poin
     return;
   }
 
-  UndistortPcl(lidar_meas, stat, *cur_pcl_un_);
+  if (lidar_meas.true_roi_time_compensation_requested)
+  {
+    UndistortPclByRoiTiming(lidar_meas, stat, *cur_pcl_un_);
+  }
+  else
+  {
+    UndistortPcl(lidar_meas, stat, *cur_pcl_un_);
+  }
   // cout << "[ IMU ] undistorted point num: " << cur_pcl_un_->size() << endl;
 }

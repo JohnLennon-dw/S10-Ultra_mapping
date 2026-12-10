@@ -42,6 +42,7 @@ def generate_launch_description():
     use_sim_time = LaunchConfiguration("use_sim_time")
     load_camera_params = LaunchConfiguration("load_camera_params")
     params_file = LaunchConfiguration("params_file")
+    mode_params_file = LaunchConfiguration("mode_params_file")
     camera_params_file = LaunchConfiguration("camera_params_file")
     rviz_config = LaunchConfiguration("rviz_config")
     img_en = LaunchConfiguration("img_en")
@@ -57,6 +58,10 @@ def generate_launch_description():
     lio_voxel_size = LaunchConfiguration("lio_voxel_size")
     lio_max_iterations = LaunchConfiguration("lio_max_iterations")
     lio_min_eigen_value = LaunchConfiguration("lio_min_eigen_value")
+    lio_min_effective_features = LaunchConfiguration("lio_min_effective_features")
+    lio_max_average_residual = LaunchConfiguration("lio_max_average_residual")
+    lio_occlusion_guard_min_bad_frames = LaunchConfiguration("lio_occlusion_guard_min_bad_frames")
+    lio_occlusion_guard_freeze_frames = LaunchConfiguration("lio_occlusion_guard_freeze_frames")
     lio_max_points_num = LaunchConfiguration("lio_max_points_num")
     vio_max_iterations = LaunchConfiguration("vio_max_iterations")
     vio_img_point_cov = LaunchConfiguration("vio_img_point_cov")
@@ -83,6 +88,7 @@ def generate_launch_description():
             "use_sim_time": use_sim_time,
             "load_camera_params": load_camera_params,
             "params_file": params_file,
+            "mode_params_file": mode_params_file,
             "camera_params_file": camera_params_file,
             "rviz_config": rviz_config,
             "img_en": img_en,
@@ -98,6 +104,10 @@ def generate_launch_description():
             "lio_voxel_size": lio_voxel_size,
             "lio_max_iterations": lio_max_iterations,
             "lio_min_eigen_value": lio_min_eigen_value,
+            "lio_min_effective_features": lio_min_effective_features,
+            "lio_max_average_residual": lio_max_average_residual,
+            "lio_occlusion_guard_min_bad_frames": lio_occlusion_guard_min_bad_frames,
+            "lio_occlusion_guard_freeze_frames": lio_occlusion_guard_freeze_frames,
             "lio_max_points_num": lio_max_points_num,
             "vio_max_iterations": vio_max_iterations,
             "vio_img_point_cov": vio_img_point_cov,
@@ -197,6 +207,7 @@ def generate_launch_description():
         DeclareLaunchArgument("use_sim_time", default_value="false"),
         DeclareLaunchArgument("load_camera_params", default_value="true"),      # 跑 VIO 时必须开启；若只排查 LIO，可关闭。
         DeclareLaunchArgument("params_file", default_value=default_params),     # S10 主运行参数 YAML。
+        DeclareLaunchArgument("mode_params_file", default_value=""),           # 可选模式参数；用于让 LIVO/LIO 的关键开关保持自洽。
         DeclareLaunchArgument("camera_params_file", default_value=default_cam_params), # 提供给 parameter_blackboard 的 S10 相机内参 YAML。
         DeclareLaunchArgument("rviz_config", default_value=default_rviz),       # 当前设备使用的 RViz 配置。
         DeclareLaunchArgument("lid_topic", default_value="/lx_camera_node/LxCamera_LidarCloud"), # 传感器就绪门订阅的 LiDAR 话题。
@@ -215,6 +226,10 @@ def generate_launch_description():
         DeclareLaunchArgument("lio_voxel_size", default_value="0.5"),          # S10 稳定基线地图体素。当前实测明显比 0.05 更稳。
         DeclareLaunchArgument("lio_max_iterations", default_value="10"),        # 贴近 ROS1 S10 参考值。
         DeclareLaunchArgument("lio_min_eigen_value", default_value="0.0025"),   # 贴近 ROS1 S10 参考值，减少弱平面误配。
+        DeclareLaunchArgument("lio_min_effective_features", default_value="50"), # 低于该值时拒绝弱约束状态更新。
+        DeclareLaunchArgument("lio_max_average_residual", default_value="0.08"), # 高于该值时拒绝高残差状态更新。
+        DeclareLaunchArgument("lio_occlusion_guard_min_bad_frames", default_value="2"), # 连续坏帧达到该值后触发遮挡保护。
+        DeclareLaunchArgument("lio_occlusion_guard_freeze_frames", default_value="8"), # 遮挡保护触发后的冻结帧数。
         DeclareLaunchArgument("lio_max_points_num", default_value="50"),        # 贴近 ROS1 S10 参考值，降低地图体素负担。
         DeclareLaunchArgument("vio_max_iterations", default_value="5"),         # 视觉每层最大迭代次数。调小后更偏向“微调”而非强修正。
         DeclareLaunchArgument("vio_img_point_cov", default_value="100"),        # 视觉点协方差。调大后更不信任视觉，对 LIO 更保守。

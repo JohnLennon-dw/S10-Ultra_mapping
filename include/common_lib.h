@@ -24,6 +24,7 @@ which is included as part of this source code package.
 #include <tf2/LinearMath/Transform.hpp>
 #include <tf2/LinearMath/Quaternion.hpp>
 #include <cstdint>
+#include <vector>
 
 using namespace std;
 // using namespace Eigen;   // avoid cmake error: reference to ‘Matrix’ is ambiguous
@@ -76,6 +77,16 @@ struct MeasureGroup
   };
 };
 
+struct RoiPointTiming
+{
+  std::uint8_t exposure_id = 0;
+  std::uint8_t roi_id = 0;
+  std::int64_t roi_sample_time_ns = 0;
+  std::int64_t point_offset_inside_roi_ns = 0;
+  std::int64_t point_absolute_time_ns = 0;
+  std::uint32_t original_point_index = 0;
+};
+
 struct LidarMeasureGroup
 {
   double lidar_frame_beg_time;
@@ -87,6 +98,11 @@ struct LidarMeasureGroup
   deque<struct MeasureGroup> measures;
   EKF_STATE lio_vio_flg;
   int lidar_scan_index_now;
+  std::vector<RoiPointTiming> roi_point_timing;
+  bool has_valid_roi_timing;
+  bool true_roi_time_compensation_requested;
+  bool roi_time_compensation_applied;
+  std::int64_t reconstructed_reference_time_ns;
 
   LidarMeasureGroup()
   {
@@ -100,6 +116,10 @@ struct LidarMeasureGroup
     this->measures.clear();
     lidar_scan_index_now = 0;
     last_lio_update_time = -1.0;
+    has_valid_roi_timing = false;
+    true_roi_time_compensation_requested = false;
+    roi_time_compensation_applied = false;
+    reconstructed_reference_time_ns = 0;
   };
 };
 

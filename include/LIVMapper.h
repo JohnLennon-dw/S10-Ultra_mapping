@@ -78,7 +78,11 @@ public:
 	                                     uint64_t segment_id_b = 0,
 	                                     uint8_t exposure_id_a = 0,
 	                                     uint8_t exposure_id_b = 0,
-	                                     const std::vector<uint64_t> &point_segment_ids = {});
+	                                     const std::vector<uint64_t> &point_segment_ids = {},
+	                                     const std::vector<RoiPointTiming> &roi_point_timing = {},
+	                                     bool has_valid_roi_timing = false,
+	                                     bool true_roi_time_compensation_requested = false,
+	                                     std::int64_t reconstructed_reference_time_ns = 0);
 	  void popLidarFrameFromBuffer();
 	  void clearLidarFrameBuffers();
 	  void updateRuntimeState(bool measurement_available);
@@ -234,6 +238,8 @@ public:
 	  bool interleaved_map_first_appearance_only = true;
 	  bool interleaved_abort_on_timing_error = true;
 	  bool interleaved_abort_on_double_deskew = true;
+	  bool enable_true_roi_time_compensation = false;
+	  bool paper_roi_undistortion_enabled_ = false;
 	  int exposure_seq_recon_index_ = 0;
 	  bool exposure_seq_composition_logged_ = false;
 
@@ -253,6 +259,8 @@ public:
 	    double t_ref = 0.0;
 	    PointCloudXYZI::Ptr raw_points;
 	    std::vector<double> point_abs_time_sec;
+	    std::vector<RoiPointTiming> roi_point_timing;
+	    bool has_valid_roi_timing = false;
 	    bool inserted_to_map = false;
 	    SegmentCloud() : raw_points(new PointCloudXYZI()) {}
 	  };
@@ -265,6 +273,10 @@ public:
 	  std::deque<uint8_t> lid_segment_exposure_id_a_buffer_;
 	  std::deque<uint8_t> lid_segment_exposure_id_b_buffer_;
 	  std::deque<std::vector<uint64_t>> lid_point_segment_id_buffer_;
+	  std::deque<std::vector<RoiPointTiming>> lid_roi_point_timing_buffer_;
+	  std::deque<bool> lid_roi_timing_valid_buffer_;
+	  std::deque<bool> lid_true_roi_time_compensation_requested_buffer_;
+	  std::deque<std::int64_t> lid_reconstructed_reference_time_ns_buffer_;
 	  std::vector<uint64_t> current_lidar_point_segment_ids_;
 	  bool current_lidar_frame_is_interleaved_ = false;
 	  uint64_t current_recon_id_ = 0;

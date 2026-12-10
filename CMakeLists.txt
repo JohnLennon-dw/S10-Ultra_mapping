@@ -177,7 +177,7 @@ if(NOT FAST_LIVO_VIKIT_ROS_TARGET)
   message(FATAL_ERROR "vikit_ros target was not exported by find_package(vikit_ros).")
 endif()
 
-set(COMMON_DEPENDENCIES Threads::Threads fmt::fmt)
+set(COMMON_DEPENDENCIES Threads::Threads fmt::fmt Sophus::Sophus)
 if(OpenMP_CXX_FOUND)
   list(APPEND COMMON_DEPENDENCIES OpenMP::OpenMP_CXX)
 endif()
@@ -186,6 +186,7 @@ add_library(fast_livo_build_config INTERFACE)
 target_compile_features(fast_livo_build_config INTERFACE cxx_std_17)
 target_compile_definitions(fast_livo_build_config INTERFACE ${FAST_LIVO_COMMON_COMPILE_DEFINITIONS})
 target_compile_options(fast_livo_build_config INTERFACE ${FAST_LIVO_COMMON_COMPILE_OPTIONS})
+target_link_libraries(fast_livo_build_config INTERFACE Sophus::Sophus)
 target_include_directories(fast_livo_build_config INTERFACE
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
   $<INSTALL_INTERFACE:include>
@@ -212,6 +213,9 @@ add_library(runtime_state
 add_library(diagnostics
   src/diagnostics/runtime_state_diagnostics.cpp
 )
+add_library(roi_deskew_timing
+  src/deskew/roi_timing.cpp
+)
 add_library(vio src/vio.cpp src/frame.cpp src/visual_point.cpp)
 add_library(lio src/voxel_map.cpp)
 add_library(pre src/preprocess.cpp)
@@ -223,6 +227,7 @@ target_link_libraries(data_contract fast_livo_build_config)
 target_link_libraries(sensor_bridge fast_livo_build_config)
 target_link_libraries(runtime_state fast_livo_build_config)
 target_link_libraries(diagnostics fast_livo_build_config)
+target_link_libraries(roi_deskew_timing fast_livo_build_config)
 target_link_libraries(vio fast_livo_build_config)
 target_link_libraries(lio fast_livo_build_config)
 target_link_libraries(pre fast_livo_build_config)
@@ -234,6 +239,7 @@ ament_target_dependencies(vio ${dependencies} )
 ament_target_dependencies(sensor_bridge ${dependencies})
 ament_target_dependencies(runtime_state ${dependencies})
 ament_target_dependencies(diagnostics ${dependencies})
+ament_target_dependencies(roi_deskew_timing ${dependencies})
 ament_target_dependencies(lio ${dependencies})
 ament_target_dependencies(pre ${dependencies})
 ament_target_dependencies(imu_proc ${dependencies})
@@ -243,6 +249,7 @@ ament_target_dependencies(laser_mapping ${dependencies})
 target_link_libraries(laser_mapping 
     diagnostics
     runtime_state
+    roi_deskew_timing
     sensor_bridge
     data_contract
     ${FAST_LIVO_VIKIT_COMMON_TARGET}
@@ -258,8 +265,8 @@ target_link_libraries(vio
   ${COMMON_DEPENDENCIES}
 )
 target_link_libraries(lio utils ${COMMON_DEPENDENCIES})
-target_link_libraries(pre sensor_bridge data_contract ${COMMON_DEPENDENCIES})
-target_link_libraries(imu_proc ${COMMON_DEPENDENCIES})
+target_link_libraries(pre sensor_bridge data_contract roi_deskew_timing ${COMMON_DEPENDENCIES})
+target_link_libraries(imu_proc roi_deskew_timing ${COMMON_DEPENDENCIES})
 
 # Add the main executable
 add_executable(fastlivo_mapping src/main.cpp)
@@ -276,7 +283,7 @@ target_link_libraries(fastlivo_mapping
   imu_proc
   ${PCL_LIBRARIES}
   ${OpenCV_LIBRARIES}
-  ${Sophus_LIBRARIES}
+  Sophus::Sophus
   ${Boost_LIBRARIES}
 )
 
@@ -337,6 +344,14 @@ if(BUILD_TESTING)
   if(TARGET test_runtime_state_transition)
     target_link_libraries(test_runtime_state_transition diagnostics runtime_state)
     ament_target_dependencies(test_runtime_state_transition diagnostic_msgs rclcpp std_msgs)
+  endif()
+
+  ament_add_gtest(test_true_roi_timing
+    test/test_true_roi_timing.cpp
+  )
+  if(TARGET test_true_roi_timing)
+    target_link_libraries(test_true_roi_timing roi_deskew_timing)
+    ament_target_dependencies(test_true_roi_timing sensor_msgs tf2_ros)
   endif()
 endif()
 

@@ -1,0 +1,207 @@
+/**:
+  ros__parameters:
+
+    # 核心话题与总开关。
+    # `img_en=1` 表示启用视觉前端；如果你只想先排查 LIO，请先改成 0。
+    common:
+      img_topic: "/lx_camera_node/LxCamera_Rgb"              # S10 驱动输出的 RGB 话题。
+      lid_topic: "/lx_camera_node/LxCamera_LidarCloud"       # FAST-LIVO2 使用的 PointCloud2 话题。
+      imu_topic: "/lx_camera_node/LxCamera_Imu"              # FAST-LIVO2 使用的 IMU 话题。
+      img_en: 1                                              # 1：开启 VIO；0：只跑 LIO。若建图明显发散，先关掉它隔离问题。
+      lidar_en: 1                                            # 正常使用保持开启。
+      ros_driver_bug_fix: false                              # 旧 Livox 兼容项，MRDVS S10 不需要。
+      sensor_qos_depth: 100                                  # 传感器订阅 QoS 深度。过大容易积压“历史数据”，过小会在抖动时丢包。
+
+    # 外参。
+    # `extrinsic_*` 是 LiDAR -> IMU。
+    # `Rcl/Pcl` 是 LiDAR -> 相机的回退值，仅在启动时 tf2 查询失败时使用。
+    # 对 S10，优先使用设备在 `/tf` 发布的相机外参。
+    extrin_calib:
+      extrinsic_T: [0.014569, -0.002738, 0.022567]           # LiDAR -> IMU 平移（米）。这里错了会导致长期漂移和重力对齐异常。
+      extrinsic_R: [1.0, 0.0, 0.0,
+                    0.0, 1.0, 0.0,
+                    0.0, 0.0, 1.0]                           # LiDAR -> IMU 旋转。单位阵表示当前按“无旋转偏置”处理。
+      use_tf_camera_extrinsic: false                         # 默认先用固定标定值试跑。当前这组 Rcl/Pcl 已按 `/tf` 的 `mrdvs_tof -> mrdvs_rgb` 固化，运行期不再依赖 tf。
+      camera_tf_parent: "mrdvs_tof"                          # 设备 TF 树中的父坐标系。
+      camera_tf_child: "mrdvs_rgb"                           # 设备 TF 树中的子坐标系。
+      camera_tf_timeout_sec: 0.5                             # 启动阶段超过该时间仍查不到 tf2，就回退到下面的 YAML Rcl/Pcl；运行中不会重复查 tf。
+      # 注意：SDK 原始打印的 `ext_rgb_tof` 是反方向；这里必须使用 `/tf` 中实际发布的 `mrdvs_tof -> mrdvs_rgb`。
+      Rcl: [0.999996066, 0.001580339, -0.002326314,
+            -0.001573798, 0.999994814, 0.002810854,
+            0.002330744, -0.002807181, 0.999993324]         # LiDAR(ToF) -> RGB 的固定旋转。2026-06-24 用户更新。
+      # 对应 `/tf` 中 `mrdvs_tof -> mrdvs_rgb` 的固定平移。单位米。
+      # 旧的正平移 [0.000882930338, 0.016045370102, -0.002538172722] 实际对应的是反方向，不应直接用于 FAST-LIVO2。
+      Pcl: [-0.000817686, -0.016701584, -0.001112351] # LiDAR(ToF) -> RGB 的固定平移（米）。2026-06-24 用户更新: T=[-0.8177, 16.7016, 1.1124]mm 取负。
+
+    # 时间对齐。
+    # 当你看到 `Data Cut`、图像明显超前/滞后、或者视觉慢性漂移时，优先调这里。
+    time_offset:
+      imu_time_offset: 0.0                                  # IMU 时间戳偏移（秒）。只有在明确测到 IMU 早到/晚到时再改。
+      img_time_offset: 0.020                                # RGB 相对 IMU 的时间偏移（秒）。基于当前设备短时实测，0.020 比 0.010 更少触发 Data Cut 的图像夹紧，且视觉取点更积极；后续若长跑仍漂，再围绕 0.015~0.025 细扫。
+      image_sync_slack: 0.005                               # 正常运行期的容差（秒）。调大可减少丢帧，但会增加错配风险。
+      startup_image_sync_slack: 0.03                        # 启动阶段专用容差（秒），用于吸收上电后的首帧抖动。
+      exposure_time_init: 0.0                               # 曝光中心补偿（秒）。在其他时间项稳定前，一般先保持 0。
+      lidar_time_offset: 0.0                                # LiDAR 头时间偏移（秒）。除非确认设备侧有固定偏差，否则保持 0。
+
+    # 运行时缓存上限（防止处理跟不上时越积越多，出现“画面和建图延迟”）。
+    # 原则：现场若偶发掉帧可稍微增大；若持续卡顿、延迟回放，优先减小。
+    runtime:
+      buffer_limits:
+        lidar: 120                                           # LiDAR 帧缓存上限（帧）。
+        imu: 4000                                            # IMU 缓存上限（条）。
+        image: 120                                           # 图像缓存上限（帧）。
+        imu_propagate: 4000                                  # IMU 外推缓存上限（条）。
+      path_max_poses: 2000                                   # `/path` 最多保留的位姿数量。0 表示不裁剪，但长时间运行会拖慢 RViz。
+      logging:
+        sensor_timestamps: false                             # 是否打印每帧 LiDAR/图像头时间。现场排同步时再开，平时建议关。
+        timing_tables: false                                 # 是否打印 LIO/VIO 大型耗时表。关闭可明显减少终端 I/O 干扰。
+        timing_table_interval: 50                            # 开启耗时表后，每多少帧打印一次。值越大，对实时性的影响越小。
+        feature_stats: false                                 # 是否打印 LIO/VIO 的高频特征统计。默认关闭，避免现场刷屏。
+        feature_stats_interval: 20                           # 开启特征统计后，每多少帧打印一次。值越大，终端越安静。
+        startup_status: false                                # 是否打印 IMU 初始化进度、首帧到达、重力对齐开始/结束等一次性启动状态提示。
+        undistort_diagnostics: true                          # 是否在高动态时打印 UndistortPcl 诊断。用于抓时间跨度、积分量和最大点补偿量。
+        undistort_diagnostic_log_interval_ms: 1000           # 高动态诊断最小打印间隔（毫秒）。避免剧烈运动时刷屏。
+        undistort_trigger_rotation_deg: 5.0                 # 单帧 IMU 积分旋转超过该阈值时，打印一次高动态 deskew 诊断。
+        undistort_trigger_point_offset_m: 0.2               # 单帧最大点补偿量超过该阈值时，打印一次高动态 deskew 诊断。
+        sync_warning_grace_sec: 6.0                          # 启动后前多少秒静默 `IMU and LiDAR not synced`。用于屏蔽设备刚上电时的同步抖动。
+        sync_warning_interval_ms: 2000                       # 超过启动宽限期后，这类同步告警的最小打印间隔（毫秒）。
+      input_validation:
+        enabled: true                                        # 是否把原始 PointCloud2 / IMU 先转换成 data_contract 做只读校验。当前只打诊断日志，不改估计器结果。
+        log_valid_samples: false                             # false：只在发现异常时打印；true：正常样本也按节流间隔打印摘要。
+        lidar_sample_stride: 10                              # 每多少帧 LiDAR 做一次 data_contract 校验。值越大，额外开销越小；值越小，输入异常发现越快。
+        log_interval_ms: 5000                                # 输入契约日志的最小打印间隔（毫秒），同时作用于 LiDAR 和 IMU。
+        imu_gap_threshold_ms: 50.0                           # IMU 相邻两条原始消息若时间间隔大于该阈值，就记为“大时间洞”，用于显式暴露输入链路抖动。
+      state_machine:
+        enabled: true                                        # 是否启用显式运行状态机。当前只做状态判断和转移日志，不改 EKF 数学。
+        log_transitions: true                                # 是否在状态变化时打印 `INIT/ALIGNING/TRACKING/DEGRADED/FROZEN/LOST` 转移日志。
+        lost_after_degraded_frames: 12                       # 连续多少帧 `DEGRADED` 后判定进入 `LOST`。值越小，越早把“长期弱约束”显式打出来。
+        lost_after_frozen_frames: 20                         # 连续多少帧 `FROZEN` 后判定进入 `LOST`。适合区分短时遮挡和真正恢复不了的冻结。
+        recover_after_tracking_frames: 3                     # 从 `LOST` 回到 `TRACKING` 前，至少需要连续多少帧健康跟踪，避免状态在边界来回抖动。
+        recovery_hold_map_frames: 5                          # 退出 `LOST` 后先进入 `RECOVERING` 的地图恢复窗口帧数。恢复期间允许继续观察轨迹，但暂不写地图。
+      diagnostics:
+        enabled: true                                        # 是否发布状态机诊断消息。发布内容包括当前状态、原因、有效特征数和平均残差。
+        topic: "/fast_livo/diagnostics/runtime_state"        # 诊断消息话题名。当前使用 `diagnostic_msgs/DiagnosticArray`，便于后续接入标准诊断工具链。
+        summary_enabled: true                                # 是否额外发布一条轻量级状态摘要字符串。适合现场直接 `ros2 topic echo` 观察，不需要解析 DiagnosticArray。
+        summary_topic: "/fast_livo/runtime_state_summary"    # 轻量级状态摘要话题名。内容压成一行，包含 state/reason/effective_feature_num/average_residual 等关键字段。
+      control:
+        suppress_cloud_on_unstable_state: true               # `FROZEN/LOST` 时是否暂停发布 `/cloud_registered`。目的是避免失稳点云继续污染下游观察和录包。
+        suppress_path_on_unstable_state: true                # `FROZEN/LOST` 时是否暂停更新 `/path`。这样路径不会把明显异常段直接写进去。
+        suppress_pose_on_lost: true                          # `LOST` 时是否暂停发布里程计和 mavros 位姿。用于防止彻底失锁后继续向下游输出错误位姿。
+      sync_guard:
+        imu_timestamp_jump_recovery_sec: 0.2                 # 单个 IMU 头时间若相对上一条前跳/回跳超过该阈值，就自动修正 imu_time_offset，保持校正后的 IMU 时间轴连续。
+        imu_recovery_warning_interval_ms: 2000               # IMU 时间异常自动修正日志的最小打印间隔（毫秒）。
+
+    # LiDAR 预处理。
+    # 这是 S10 近场稳定性的核心参数。
+    preprocess:
+      point_filter_num: 3                                   # S10 稳定基线默认值，贴近 ROS1 参考配置。当前实测能保住足够的 effective feature num，同时降低长跑负担。
+      filter_size_surf: 0.1                                 # S10 稳定基线默认值，贴近 ROS1 参考配置。优先保证长时间收敛稳定，而不是追求过密地图细节。
+      lidar_type: 100                                       # 自定义 MRDVS PointCloud2 路径。
+      scan_line: 1                                          # 当前把 S10 的 PointCloud2 按非规则点云处理。
+      blind: 0.5                                            # S10 稳定基线默认值，贴近 ROS1 参考配置。比 0.8 更保留近场约束，能减轻室内慢性漂移。
+      pointcloud2:
+        x_field: "x"                                        # PointCloud2 的 X 字段名。
+        y_field: "y"                                        # PointCloud2 的 Y 字段名。
+        z_field: "z"                                        # PointCloud2 的 Z 字段名。
+        intensity_field: "intensity"                        # 强度字段名。若驱动变更且没有可用强度，可设成 ""。
+        timestamp_field: "timestamp"                        # 点时间戳字段名。常见备选是 `time` 或 `t`。
+        roi_field: "roi_index"                              # ROI 索引字段名。S10 这类分块曝光设备建议保留，用于更稳的时序重建。
+        row_field: "row_pos"                                # 点在图像中的行位置字段名。
+        col_field: "col_pos"                                # 点在图像中的列位置字段名。
+        exposure_field: "exposure_id"                       # 双曝光 LiDAR 逐点曝光 ID 字段；M3/M4 的残差权重闭环依赖此字段。
+        timestamp_unit: "us"                                # 点时间戳原始单位。当前 S10 驱动匹配 `us`。
+        timestamp_scale_to_ms: 0.0                          # 强制覆盖到毫秒的倍率。保持 0 时自动按 `timestamp_unit` 换算。
+        timestamp_is_relative: false                        # false：字段是绝对设备时间；true：字段本身已是帧内相对时间。
+        sort_mode: "auto"                                   # auto：仅检测到乱序时排序；always：每帧都按点时间排序。默认保持当前行为。
+        normalization_mode: "always"                        # off：不做固定帧长归一化；always：始终归一化到固定帧长；repair_only：仅在进入修补路径时归一化。
+        force_sort: false                                   # 兼容旧配置，已废弃。仅当 `sort_mode` 未设置时才作为回退开关使用。
+        frame_duration_sec: 0.1                             # S10 文档明确建议 FAST-LIO 系列按固定 100ms 帧长处理。剧烈运动时不要再用“最后一个保留下来的点时间”当整帧结束时间，否则去畸变会明显失真。
+
+    # IMU 噪声模型。
+    # 如果静止时位姿“呼吸”或姿态轻微晃动，通常要把协方差调大。
+    # 如果状态太迟钝、跟手性很差，可能是这里设得过于保守。
+    imu:
+      imu_en: true
+      imu_int_frame: 30                                     # IMU 积分批大小。越大更新频率越低，可能更平滑，也可能更迟钝。
+      acc_cov: 0.2                                          # 加速度计测量协方差。若平移漂移明显或加计噪声大，可适当增大。
+      gyr_cov: 0.5                                          # 陀螺仪测量协方差。若姿态/航向因陀螺噪声漂移，可增大；若姿态过钝，可减小。
+      b_acc_cov: 0.0001                                     # 加速度计偏置随机游走协方差。
+      b_gyr_cov: 0.0001                                     # 陀螺仪偏置随机游走协方差。
+
+    # 视觉前端。
+    # 只有在 LIO 已经稳定以后，才建议来调这里。
+    vio:
+      max_iterations: 3                                    # 稳定 LIVO：视觉只做保守修正。
+      outlier_threshold: 500                               # 稳定 LIVO：更严格地拒绝视觉离群 patch。
+      img_point_cov: 250                                   # 稳定 LIVO：降低视觉权重，保持 LIO 主导。
+      patch_size: 8                                         # 直接法 patch 大小。越大越稳，但运行更慢。
+      patch_pyrimid_level: 4                                # 调回官方常见值；优先提高较大视角变化下的视觉对齐稳定性。
+      normal_en: true                                       # 正常使用建议保持开启。
+      raycast_en: false                                     # 实验项，除非专项测试，否则保持关闭。
+      inverse_composition_en: false                         # 另一种图像对齐模式，非对比实验时保持关闭。
+      exposure_estimate_en: true                            # 启用曝光变化补偿。
+      inv_expo_cov: 0.1                                     # 曝光估计协方差。越大表示越不信任曝光估计。
+
+    # LiDAR 后端。
+    # 这些参数直接决定 S10 近场点云能不能形成足够的几何约束。
+    lio:
+      max_iterations: 10                                   # S10 稳定基线默认值，贴近 ROS1 参考配置。
+      dept_err: 0.02                                        # 深度噪声模型（米）。越大越能容忍距离噪声，但约束会变弱。
+      beam_err: 0.05                                        # 角度/光束噪声模型。越大越容易接受噪声点。
+      min_eigen_value: 0.0025                              # S10 稳定基线默认值，贴近 ROS1 参考配置。这样能减少弱平面和噪声平面被当成有效约束。
+      min_effective_features: 50                           # LIO 最少有效匹配点数。低于该值时跳过本帧状态更新，避免弱约束坏帧把轨迹直接带飞。
+      max_average_residual: 0.08                           # LIO 平均残差上限（米）。高于该值时跳过本帧状态更新，避免明显错配写进状态和地图。
+      occlusion_guard_min_bad_frames: 2                    # 遮挡保护触发阈值。连续多少帧“特征太少 / 残差太高”后，认为当前很可能被近场动态物体挡住。
+      occlusion_guard_freeze_frames: 8                     # 遮挡保护冻结帧数。触发后连续冻结这么多帧的状态更新和地图写入，等待人或动态遮挡离开视场。
+      distance_exposure_weight_enabled: false               # M0/M1/M2 默认关闭；M3/M4 由 paper mode 或 diagnostic override 打开。
+      distance_exposure_weight_log: false                   # true 时打印并可写出 DE_WEIGHT_STATS，不改变算法逻辑。
+      distance_exposure_weight_log_interval: 1              # 每多少帧输出一次权重统计。
+      distance_exposure_high_weight_eta: 0.7                # 高曝光点权重系数。
+      distance_exposure_decay_lambda: 0.01                  # 距离衰减系数，distance_w=1/(1+lambda*r^2)。
+      distance_exposure_weight_stats_csv: ""                # 非空时将权重统计追加写入该 CSV。
+      voxel_size: 0.5                                      # S10 稳定基线默认值，贴近 ROS1 参考配置。当前实测比 0.05 更不容易在长时间运行后失锁。
+      max_layer: 2                                          # 八叉树层数。除非专项实验，否则建议保持 2。
+      max_points_num: 50                                    # S10 稳定基线默认值，贴近 ROS1 参考配置。降低单体素负担，减少长跑时地图变重。
+      layer_init_num: [5, 5, 5, 5, 5]                       # 各层初始化八叉树所需的最小点数。
+
+    # 交错式 segment 重组实验开关。
+    # 默认必须关闭；只有专项 M4_interleaved smoke test 才显式开启。
+    paper_interleaved_segment_frame: false
+    interleaved_debug_log: false
+    interleaved_map_first_appearance_only: true
+    interleaved_abort_on_timing_error: true
+    interleaved_abort_on_double_deskew: true
+    enable_true_roi_time_compensation: false                # true 时要求 ROI timing sidecar 完整；仅与 enable_roi_undistortion 同开时启用严格 ROI 时间补偿。
+
+    # 局部地图滑窗。
+    # 在短距离室内调试阶段，建议先关闭，等基线稳定后再考虑打开。
+    local_map:
+      map_sliding_en: false                                 # false：持续积累局部地图；true：长时间运行时可限制地图范围。
+      half_map_size: 100                                    # 开启滑窗后的局部地图半径（米）。
+      sliding_thresh: 8.0                                   # 触发地图滑窗的阈值。
+      log_map_sliding: false                                # 是否打印地图滑窗细节。只在专项排查局部地图裁剪时开启。
+
+    # IMU 高频里程计输出 / 重力对齐。
+    uav:
+      imu_rate_odom: false                                  # 是否额外发布 IMU 频率的里程计。正常 S10 建图不需要。
+      gravity_align_en: true                                # 正常使用建议保持开启；除非只想调初始化流程。
+
+    # 发布控制。
+    publish:
+      dense_map_en: false                                   # 稳定 LIVO：关闭稠密点云以降低 NX 与 RViz 负载。
+      pub_effect_point_en: false                            # 只发布有效匹配点。适合调试，不适合常规使用。
+      pub_plane_en: false                                   # 发布平面地图标记，主要用于后端调试。
+      pub_scan_num: 1                                       # 每帧都发布。调大可跳帧，减轻 RViz 负担。
+      blind_rgb_points: 0.0                                 # 彩色点云的盲区阈值。若不专门调彩色地图，保持 0。
+
+    # 输出与日志。
+    evo:
+      seq_name: "s10u_bag"                                  # 一些日志/导出文件的前缀名。
+      pose_output_en: false                                 # 是否导出位姿 txt。调参阶段一般先关闭。
+
+    # PCD 导出。
+    pcd_save:
+      pcd_save_en: false                                    # 是否保存 PCD。实时调试阶段建议关闭。
+      colmap_output_en: false                               # 开启视觉导出链路。除非明确要走该工作流，否则不要开。
+      filter_size_pcd: 0.1                                  # 仅影响保存出的 PCD 下采样，不影响在线 SLAM。
+      interval: -1                                          # -1：保存到一个文件；正数：按间隔切分保存。

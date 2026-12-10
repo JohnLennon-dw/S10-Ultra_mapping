@@ -11,6 +11,7 @@ which is included as part of this source code package.
 */
 
 #include "preprocess.h"
+#include "fast_livo/deskew/roi_timing.h"
 #include <algorithm>
 #include <cstdint>
 #include <cstring>
@@ -189,6 +190,8 @@ Preprocess::Preprocess() : feature_enabled(0), lidar_type(AVIA), blind(0.01), po
   last_point_abs_time_sec.clear();
   last_point_abs_time_available = false;
   last_point_abs_time_header_aligned = false;
+  last_roi_point_timing.clear();
+  last_roi_point_timing_available = false;
   point_time_non_monotonic_count = 0;
   point_time_sort_applied_count = 0;
   point_time_normalization_applied_count = 0;
@@ -246,6 +249,11 @@ void Preprocess::configurePointCloud2Layout(const std::string &x_field,
 
 void Preprocess::process(const livox_ros_driver2::msg::CustomMsg::SharedPtr &msg, PointCloudXYZI::Ptr &pcl_out)
 {
+  last_point_abs_time_sec.clear();
+  last_point_abs_time_available = false;
+  last_point_abs_time_header_aligned = false;
+  last_roi_point_timing.clear();
+  last_roi_point_timing_available = false;
   avia_handler(msg);
   *pcl_out = pl_surf;
 }
@@ -257,6 +265,8 @@ void Preprocess::process(const sensor_msgs::msg::PointCloud2::ConstSharedPtr &ms
   last_point_abs_time_sec.clear();
   last_point_abs_time_available = false;
   last_point_abs_time_header_aligned = false;
+  last_roi_point_timing.clear();
+  last_roi_point_timing_available = false;
   switch (lidar_type)
   {
   case MRDVS:              // 新增分支
@@ -1334,6 +1344,8 @@ void Preprocess::mrdvs_handler(const sensor_msgs::msg::PointCloud2::ConstSharedP
   last_point_abs_time_sec.clear();
   last_point_abs_time_available = false;
   last_point_abs_time_header_aligned = false;
+  last_roi_point_timing.clear();
+  last_roi_point_timing_available = false;
   last_point_time_summary = PointTimeDecisionSummary{};
   last_point_time_summary.assessed = true;
   last_point_time_summary.used_absolute = !pointcloud2_timestamp_is_relative;
@@ -1446,6 +1458,7 @@ void Preprocess::mrdvs_handler(const sensor_msgs::msg::PointCloud2::ConstSharedP
     PointType point;
     double point_time = 0.0;
     std::uint8_t roi = 0;
+    bool has_roi = false;
     std::uint16_t row = 0;
     std::uint16_t col = 0;
     std::uint8_t exposure_id = 0;
@@ -1544,6 +1557,7 @@ void Preprocess::mrdvs_handler(const sensor_msgs::msg::PointCloud2::ConstSharedP
         roi_value >= 0.0)
     {
       record.roi = static_cast<std::uint8_t>(std::min<double>(roi_value, std::numeric_limits<std::uint8_t>::max()));
+      record.has_roi = true;
     }
     if (row_field != nullptr &&
         readNumericField(point_data, *row_field, row_value) &&
@@ -1636,6 +1650,8 @@ void Preprocess::mrdvs_handler(const sensor_msgs::msg::PointCloud2::ConstSharedP
   }
 
   last_point_abs_time_sec.reserve(records.size());
+  last_roi_point_timing.reserve(records.size());
+  bool roi_timing_sidecar_valid = true;
   for (const auto &record : records)
   {
     pl_surf.points.push_back(record.point);
@@ -1645,8 +1661,26 @@ void Preprocess::mrdvs_handler(const sensor_msgs::msg::PointCloud2::ConstSharedP
                                     ? record.point_time * timestamp_scale_to_sec
                                     : msg_header_time_sec + point_time_offset * timestamp_scale_to_sec;
     last_point_abs_time_sec.push_back(abs_time_sec);
+    RoiPointTiming roi_timing;
+    roi_timing.exposure_id = record.exposure_id;
+    roi_timing.roi_id = record.roi;
+    roi_timing.point_absolute_time_ns = fast_livo::deskew::SecondsToNanoseconds(abs_time_sec);
+    roi_timing.original_point_index = static_cast<std::uint32_t>(
+        std::min<std::size_t>(record.original_index, std::numeric_limits<std::uint32_t>::max()));
+    last_roi_point_timing.push_back(roi_timing);
+    if (!record.has_roi || !std::isfinite(abs_time_sec) || roi_timing.point_absolute_time_ns <= 0)
+    {
+      roi_timing_sidecar_valid = false;
+    }
   }
   last_point_abs_time_available = last_point_abs_time_sec.size() == pl_surf.points.size();
+  fast_livo::deskew::RecomputeRoiSampleStarts(last_roi_point_timing);
+  std::string roi_timing_invalid_reason;
+  last_roi_point_timing_available =
+      roi_timing_sidecar_valid &&
+      fast_livo::deskew::ValidateRoiTiming(last_roi_point_timing,
+                                           pl_surf.points.size(),
+                                           &roi_timing_invalid_reason);
 
   bool apply_normalization = false;
   if (pointcloud2_frame_duration_ms > 0.0 && pl_surf.points.size() > 1)

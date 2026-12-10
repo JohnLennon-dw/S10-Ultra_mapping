@@ -243,6 +243,8 @@ public:
   std::vector<double> last_point_abs_time_sec;
   bool last_point_abs_time_available;
   bool last_point_abs_time_header_aligned;
+  std::vector<RoiPointTiming> last_roi_point_timing;
+  bool last_roi_point_timing_available;
   std::size_t point_time_non_monotonic_count;
   std::size_t point_time_sort_applied_count;
   std::size_t point_time_normalization_applied_count;

@@ -1,0 +1,11 @@
+# paper_M0: paper-facing alias for old M0.
+# Baseline: full dual-exposure cycle, no exposure sliding, no ROI compensation,
+# no distance-exposure joint weight. FAST-LIVO2 core logic is unchanged.
+/**:
+  ros__parameters:
+    enable_exposure_sliding_frame: false
+    enable_roi_undistortion: false
+    enable_distance_exposure_weight: false
+    enable_base_imu_deskew: true
+    distance_exposure_high_weight_eta: 0.7
+    distance_exposure_decay_lambda: 0.01

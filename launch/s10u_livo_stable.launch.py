@@ -36,6 +36,7 @@ def generate_launch_description():
     use_sim_time = LaunchConfiguration("use_sim_time")
     load_camera_params = LaunchConfiguration("load_camera_params")
     params_file = LaunchConfiguration("params_file")
+    mode_params_file = LaunchConfiguration("mode_params_file")
     camera_params_file = LaunchConfiguration("camera_params_file")
     rviz_config = LaunchConfiguration("rviz_config")
     dense_map_en = LaunchConfiguration("dense_map_en")
@@ -82,6 +83,7 @@ def generate_launch_description():
         DeclareLaunchArgument("use_sim_time", default_value="false"),
         DeclareLaunchArgument("load_camera_params", default_value="true"),
         DeclareLaunchArgument("params_file", default_value=default_params),
+        DeclareLaunchArgument("mode_params_file", default_value=""),
         DeclareLaunchArgument("camera_params_file", default_value=default_cam_params),
         DeclareLaunchArgument("rviz_config", default_value=default_rviz),
         DeclareLaunchArgument("dense_map_en", default_value="false"),       # 稳定调试阶段先关闭稠密点云，降低 CPU/RViz 压力。
@@ -128,6 +130,7 @@ def generate_launch_description():
                 "use_sim_time": use_sim_time,
                 "load_camera_params": load_camera_params,
                 "params_file": params_file,
+                "mode_params_file": mode_params_file,
                 "camera_params_file": camera_params_file,
                 "rviz_config": rviz_config,
                 "img_en": "1",

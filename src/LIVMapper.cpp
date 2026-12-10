@@ -12,6 +12,7 @@ which is included as part of this source code package.
 
 #include "LIVMapper.h"
 #include "fast_livo/data_contract/frame_convention.h"
+#include "fast_livo/deskew/roi_timing.h"
 #include "fast_livo/runtime/sync_decision.h"
 #include "fast_livo/sensor_bridge/ros_input_adapter.h"
 #include <algorithm>
@@ -474,6 +475,7 @@ void LIVMapper::readParameters(rclcpp::Node::SharedPtr &node)
 	  this->node->declare_parameter<bool>("interleaved_abort_on_timing_error", true);
 	  this->node->declare_parameter<bool>("interleaved_abort_on_double_deskew", true);
 	  this->node->declare_parameter<bool>("enable_roi_undistortion", false);
+	  this->node->declare_parameter<bool>("enable_true_roi_time_compensation", false);
   this->node->declare_parameter<int>("lio.max_iterations_full_frame", 10);
   this->node->declare_parameter<int>("lio.max_iterations_low_exposure", 7);
   this->node->declare_parameter<int>("lio.max_iterations_high_exposure", 3);
@@ -845,6 +847,8 @@ void LIVMapper::readParameters(rclcpp::Node::SharedPtr &node)
 	  this->node->get_parameter("interleaved_abort_on_timing_error", interleaved_abort_on_timing_error);
 	  this->node->get_parameter("interleaved_abort_on_double_deskew", interleaved_abort_on_double_deskew);
 	  this->node->get_parameter("enable_roi_undistortion", paper_roi_undistortion_enabled);
+	  this->node->get_parameter("enable_true_roi_time_compensation", enable_true_roi_time_compensation);
+	  paper_roi_undistortion_enabled_ = paper_roi_undistortion_enabled;
   this->node->get_parameter("lio.max_iterations_full_frame", max_iterations_full_frame);
   this->node->get_parameter("lio.max_iterations_low_exposure", max_iterations_low_exposure);
   this->node->get_parameter("lio.max_iterations_high_exposure", max_iterations_high_exposure);
@@ -977,10 +981,11 @@ void LIVMapper::readParameters(rclcpp::Node::SharedPtr &node)
               paper_distance_exposure_high_weight_eta,
               paper_distance_exposure_decay_lambda);
 	  RCLCPP_INFO(this->node->get_logger(),
-	              "PAPER_MODE_ACTIVE: %s sliding_frame=%d roi_undistortion=%d de_weight=%d base_deskew=%d eta=%.3f lambda=%.4f",
+	              "PAPER_MODE_ACTIVE: %s sliding_frame=%d roi_undistortion=%d true_roi_time_compensation=%d de_weight=%d base_deskew=%d eta=%.3f lambda=%.4f",
               paper_mode_name,
               paper_exposure_sliding_frame_enabled ? 1 : 0,
               paper_roi_undistortion_enabled ? 1 : 0,
+	              enable_true_roi_time_compensation ? 1 : 0,
               paper_distance_exposure_weight_enabled ? 1 : 0,
 	              paper_base_imu_deskew_enabled ? 1 : 0,
 	              paper_distance_exposure_high_weight_eta,
@@ -2590,7 +2595,11 @@ std::size_t LIVMapper::pushLidarFrameToBuffer(const PointCloudXYZI::Ptr &cloud,
                                               const uint64_t segment_id_b,
                                               const uint8_t exposure_id_a,
                                               const uint8_t exposure_id_b,
-                                              const std::vector<uint64_t> &point_segment_ids)
+                                              const std::vector<uint64_t> &point_segment_ids,
+                                              const std::vector<RoiPointTiming> &roi_point_timing,
+                                              const bool has_valid_roi_timing,
+                                              const bool true_roi_time_compensation_requested,
+                                              const std::int64_t reconstructed_reference_time_ns)
 {
   lid_raw_data_buffer.push_back(cloud);
   lid_header_time_buffer.push_back(frame_beg_time);
@@ -2603,6 +2612,10 @@ std::size_t LIVMapper::pushLidarFrameToBuffer(const PointCloudXYZI::Ptr &cloud,
   lid_segment_exposure_id_a_buffer_.push_back(exposure_id_a);
   lid_segment_exposure_id_b_buffer_.push_back(exposure_id_b);
   lid_point_segment_id_buffer_.push_back(point_segment_ids);
+  lid_roi_point_timing_buffer_.push_back(roi_point_timing);
+  lid_roi_timing_valid_buffer_.push_back(has_valid_roi_timing);
+  lid_true_roi_time_compensation_requested_buffer_.push_back(true_roi_time_compensation_requested);
+  lid_reconstructed_reference_time_ns_buffer_.push_back(reconstructed_reference_time_ns);
 
   std::size_t dropped = 0;
   while (lid_raw_data_buffer.size() > lidar_buffer_max_size && !lid_raw_data_buffer.empty())
@@ -2626,6 +2639,10 @@ void LIVMapper::popLidarFrameFromBuffer()
   if (!lid_segment_exposure_id_a_buffer_.empty()) lid_segment_exposure_id_a_buffer_.pop_front();
   if (!lid_segment_exposure_id_b_buffer_.empty()) lid_segment_exposure_id_b_buffer_.pop_front();
   if (!lid_point_segment_id_buffer_.empty()) lid_point_segment_id_buffer_.pop_front();
+  if (!lid_roi_point_timing_buffer_.empty()) lid_roi_point_timing_buffer_.pop_front();
+  if (!lid_roi_timing_valid_buffer_.empty()) lid_roi_timing_valid_buffer_.pop_front();
+  if (!lid_true_roi_time_compensation_requested_buffer_.empty()) lid_true_roi_time_compensation_requested_buffer_.pop_front();
+  if (!lid_reconstructed_reference_time_ns_buffer_.empty()) lid_reconstructed_reference_time_ns_buffer_.pop_front();
 }
 
 void LIVMapper::clearLidarFrameBuffers()
@@ -2641,6 +2658,10 @@ void LIVMapper::clearLidarFrameBuffers()
   lid_segment_exposure_id_a_buffer_.clear();
   lid_segment_exposure_id_b_buffer_.clear();
   lid_point_segment_id_buffer_.clear();
+  lid_roi_point_timing_buffer_.clear();
+  lid_roi_timing_valid_buffer_.clear();
+  lid_true_roi_time_compensation_requested_buffer_.clear();
+  lid_reconstructed_reference_time_ns_buffer_.clear();
   current_lidar_point_segment_ids_.clear();
   current_lidar_frame_is_interleaved_ = false;
   current_recon_id_ = 0;
@@ -2711,6 +2732,13 @@ void LIVMapper::standard_pcl_cbk(const sensor_msgs::msg::PointCloud2::ConstShare
     RCLCPP_WARN(this->node->get_logger(), "Dropping empty point cloud after preprocessing.");
     return;
   }
+  const bool input_roi_timing_available =
+      p_pre->last_roi_point_timing_available &&
+      p_pre->last_roi_point_timing.size() == ptr->points.size();
+  const std::vector<RoiPointTiming> input_roi_timing =
+      input_roi_timing_available ? p_pre->last_roi_point_timing : std::vector<RoiPointTiming>{};
+  const bool true_roi_requested_for_mode =
+      enable_true_roi_time_compensation && paper_roi_undistortion_enabled_;
   std::size_t dropped_lidar_frames = 0;
   {
     std::lock_guard<std::mutex> lock(mtx_buffer);
@@ -2725,7 +2753,18 @@ void LIVMapper::standard_pcl_cbk(const sensor_msgs::msg::PointCloud2::ConstShare
 	      dropped_lidar_frames += pushLidarFrameToBuffer(ptr,
 	                                                     cur_head_time,
 	                                                     std::numeric_limits<double>::quiet_NaN(),
-	                                                     CurrentExposureType::FULL_FRAME);
+	                                                     CurrentExposureType::FULL_FRAME,
+	                                                     false,
+	                                                     0,
+	                                                     0,
+	                                                     0,
+	                                                     0,
+	                                                     0,
+	                                                     {},
+	                                                     input_roi_timing,
+	                                                     input_roi_timing_available,
+	                                                     true_roi_requested_for_mode,
+	                                                     0);
 	    }
     last_timestamp_lidar = cur_head_time;
   }
@@ -2753,10 +2792,14 @@ void LIVMapper::standard_pcl_cbk(const sensor_msgs::msg::PointCloud2::ConstShare
 	    PointCloudXYZI::Ptr H_cloud(new PointCloudXYZI());
 	    std::vector<double> L_abs_times;
 	    std::vector<double> H_abs_times;
+	    std::vector<RoiPointTiming> L_roi_timing;
+	    std::vector<RoiPointTiming> H_roi_timing;
 	    L_cloud->reserve(ptr->size());
 	    H_cloud->reserve(ptr->size());
 	    L_abs_times.reserve(ptr->size());
 	    H_abs_times.reserve(ptr->size());
+	    L_roi_timing.reserve(ptr->size());
+	    H_roi_timing.reserve(ptr->size());
 	    const bool raw_abs_time_available =
 	        p_pre->last_point_abs_time_available &&
 	        p_pre->last_point_abs_time_sec.size() == ptr->points.size();
@@ -2783,18 +2826,33 @@ void LIVMapper::standard_pcl_cbk(const sensor_msgs::msg::PointCloud2::ConstShare
 	      {
 	        H_cloud->push_back(pt);
 	        H_abs_times.push_back(abs_time_sec);
+	        if (input_roi_timing_available)
+	        {
+	          H_roi_timing.push_back(input_roi_timing[point_index]);
+	        }
 	      }
 	      else
 	      {
 	        L_cloud->push_back(pt);
 	        L_abs_times.push_back(abs_time_sec);
+	        if (input_roi_timing_available)
+	        {
+	          L_roi_timing.push_back(input_roi_timing[point_index]);
+	        }
 	      }
+	    }
+	    if (input_roi_timing_available)
+	    {
+	      fast_livo::deskew::RecomputeRoiSampleStarts(L_roi_timing);
+	      fast_livo::deskew::RecomputeRoiSampleStarts(H_roi_timing);
 	    }
 
 	    if (paper_interleaved_segment_frame_enabled)
 	    {
 	      auto make_segment = [this](const PointCloudXYZI::Ptr &cloud,
 	                                 const std::vector<double> &abs_times,
+	                                 const std::vector<RoiPointTiming> &roi_timing,
+	                                 const bool has_valid_roi_timing,
 	                                 const uint8_t exposure_id,
 	                                 const uint64_t source_frame_index) {
 	        SegmentCloud segment;
@@ -2804,6 +2862,9 @@ void LIVMapper::standard_pcl_cbk(const sensor_msgs::msg::PointCloud2::ConstShare
 	        segment.raw_points.reset(new PointCloudXYZI());
 	        *(segment.raw_points) = *cloud;
 	        segment.point_abs_time_sec = abs_times;
+	        segment.roi_point_timing = roi_timing;
+	        segment.has_valid_roi_timing =
+	            has_valid_roi_timing && roi_timing.size() == cloud->points.size();
 	        if (!abs_times.empty())
 	        {
 	          const auto minmax_time = std::minmax_element(abs_times.begin(), abs_times.end());
@@ -2817,7 +2878,12 @@ void LIVMapper::standard_pcl_cbk(const sensor_msgs::msg::PointCloud2::ConstShare
 	      const uint64_t source_frame_index = interleaved_source_frame_index_++;
 	      if (!L_cloud->empty())
 	      {
-	        auto segment = make_segment(L_cloud, L_abs_times, 0, source_frame_index);
+	        auto segment = make_segment(L_cloud,
+	                                    L_abs_times,
+	                                    L_roi_timing,
+	                                    input_roi_timing_available,
+	                                    0,
+	                                    source_frame_index);
 	        if (interleaved_debug_log)
 	        {
 	          auto minmax_curv = std::minmax_element(segment.raw_points->points.begin(),
@@ -2842,7 +2908,12 @@ void LIVMapper::standard_pcl_cbk(const sensor_msgs::msg::PointCloud2::ConstShare
 	      }
 	      if (!H_cloud->empty())
 	      {
-	        auto segment = make_segment(H_cloud, H_abs_times, 1, source_frame_index);
+	        auto segment = make_segment(H_cloud,
+	                                    H_abs_times,
+	                                    H_roi_timing,
+	                                    input_roi_timing_available,
+	                                    1,
+	                                    source_frame_index);
 	        if (interleaved_debug_log)
 	        {
 	          auto minmax_curv = std::minmax_element(segment.raw_points->points.begin(),
@@ -2872,8 +2943,10 @@ void LIVMapper::standard_pcl_cbk(const sensor_msgs::msg::PointCloud2::ConstShare
 	        const SegmentCloud &second_segment = interleaved_segment_buffer_[1];
 	        PointCloudXYZI::Ptr recon_cloud(new PointCloudXYZI());
 	        std::vector<uint64_t> recon_segment_ids;
+	        std::vector<RoiPointTiming> recon_roi_timing;
 	        recon_cloud->reserve(first_segment.raw_points->size() + second_segment.raw_points->size());
 	        recon_segment_ids.reserve(first_segment.raw_points->size() + second_segment.raw_points->size());
+	        recon_roi_timing.reserve(first_segment.raw_points->size() + second_segment.raw_points->size());
 	        const double t_start_R = std::min(first_segment.t_start, second_segment.t_start);
 	        const double t_end_R = std::max(first_segment.t_end, second_segment.t_end);
 	        const double t_ref_R = t_end_R;
@@ -2898,10 +2971,24 @@ void LIVMapper::standard_pcl_cbk(const sensor_msgs::msg::PointCloud2::ConstShare
 	            curvature_max_ms = std::max(curvature_max_ms, curvature_ms);
 	            recon_cloud->push_back(point);
 	            recon_segment_ids.push_back(segment.segment_id);
+	            if (segment.has_valid_roi_timing && i < segment.roi_point_timing.size())
+	            {
+	              recon_roi_timing.push_back(segment.roi_point_timing[i]);
+	            }
 	          }
 	        };
 	        append_segment(first_segment);
 	        append_segment(second_segment);
+	        const std::int64_t t_ref_R_ns = fast_livo::deskew::SecondsToNanoseconds(t_ref_R);
+	        if (recon_roi_timing.size() == recon_cloud->points.size())
+	        {
+	          fast_livo::deskew::RecomputeRoiSampleStarts(recon_roi_timing);
+	        }
+	        std::string recon_roi_timing_reason;
+	        const bool recon_roi_timing_valid =
+	            fast_livo::deskew::ValidateRoiTiming(recon_roi_timing,
+	                                                 recon_cloud->points.size(),
+	                                                 &recon_roi_timing_reason);
 
 	        const double allowed_max_ms = (t_ref_R - t_start_R) * 1000.0 + 1.0e-3;
 	        if (curvature_min_ms < -1.0e-3 || curvature_max_ms > allowed_max_ms)
@@ -2993,7 +3080,11 @@ void LIVMapper::standard_pcl_cbk(const sensor_msgs::msg::PointCloud2::ConstShare
 	                                                         second_segment.segment_id,
 	                                                         first_segment.exposure_id,
 	                                                         second_segment.exposure_id,
-	                                                         recon_segment_ids);
+	                                                         recon_segment_ids,
+	                                                         recon_roi_timing,
+	                                                         recon_roi_timing_valid,
+	                                                         true_roi_requested_for_mode,
+	                                                         t_ref_R_ns);
 	        }
 	        interleaved_segment_buffer_.pop_front();
 	      }
@@ -3035,7 +3126,18 @@ void LIVMapper::standard_pcl_cbk(const sensor_msgs::msg::PointCloud2::ConstShare
 	        dropped_lidar_frames += pushLidarFrameToBuffer(L_cloud,
 	                                                       L_time,
 	                                                       std::numeric_limits<double>::quiet_NaN(),
-	                                                       CurrentExposureType::L_ONLY);
+	                                                       CurrentExposureType::L_ONLY,
+	                                                       false,
+	                                                       0,
+	                                                       0,
+	                                                       0,
+	                                                       0,
+	                                                       0,
+	                                                       {},
+	                                                       L_roi_timing,
+	                                                       input_roi_timing_available && L_roi_timing.size() == L_cloud->points.size(),
+	                                                       true_roi_requested_for_mode,
+	                                                       0);
 	      }
 
       if (!exposure_seq_composition_logged_ || exposure_seq_recon_index_ < 20)
@@ -3058,7 +3160,18 @@ void LIVMapper::standard_pcl_cbk(const sensor_msgs::msg::PointCloud2::ConstShare
 	        dropped_lidar_frames += pushLidarFrameToBuffer(H_cloud,
 	                                                       H_time,
 	                                                       std::numeric_limits<double>::quiet_NaN(),
-	                                                       CurrentExposureType::H_ONLY);
+	                                                       CurrentExposureType::H_ONLY,
+	                                                       false,
+	                                                       0,
+	                                                       0,
+	                                                       0,
+	                                                       0,
+	                                                       0,
+	                                                       {},
+	                                                       H_roi_timing,
+	                                                       input_roi_timing_available && H_roi_timing.size() == H_cloud->points.size(),
+	                                                       true_roi_requested_for_mode,
+	                                                       0);
 	      }
 
       if (!exposure_seq_composition_logged_ || exposure_seq_recon_index_ < 20)
@@ -3376,6 +3489,10 @@ bool LIVMapper::sync_packages(LidarMeasureGroup &meas)
     PointCloudXYZI::Ptr lidar_cloud;
     double lidar_frame_beg_time = 0.0;
     double lidar_frame_end_time = 0.0;
+    std::vector<RoiPointTiming> lidar_roi_point_timing;
+    bool lidar_has_valid_roi_timing = false;
+    bool lidar_true_roi_time_compensation_requested = false;
+    std::int64_t lidar_reference_time_ns = 0;
     MeasureGroup m;
     bool shared_buffers_modified = false;
 
@@ -3452,6 +3569,21 @@ bool LIVMapper::sync_packages(LidarMeasureGroup &meas)
 	          !lid_segment_exposure_id_b_buffer_.empty() ? lid_segment_exposure_id_b_buffer_.front() : 0;
 	      current_lidar_point_segment_ids_ =
 	          !lid_point_segment_id_buffer_.empty() ? lid_point_segment_id_buffer_.front() : std::vector<uint64_t>{};
+	      lidar_roi_point_timing =
+	          !lid_roi_point_timing_buffer_.empty() ? lid_roi_point_timing_buffer_.front() : std::vector<RoiPointTiming>{};
+	      lidar_has_valid_roi_timing =
+	          !lid_roi_timing_valid_buffer_.empty() && lid_roi_timing_valid_buffer_.front();
+	      lidar_true_roi_time_compensation_requested =
+	          !lid_true_roi_time_compensation_requested_buffer_.empty() &&
+	          lid_true_roi_time_compensation_requested_buffer_.front();
+	      lidar_reference_time_ns =
+	          !lid_reconstructed_reference_time_ns_buffer_.empty()
+	              ? lid_reconstructed_reference_time_ns_buffer_.front()
+	              : 0;
+	      if (lidar_reference_time_ns == 0)
+	      {
+	        lidar_reference_time_ns = fast_livo::deskew::SecondsToNanoseconds(lidar_frame_end_time);
+	      }
 	      popLidarFrameFromBuffer();
 	      shared_buffers_modified = true;
       ++sync_dequeue_success_count;
@@ -3464,6 +3596,13 @@ bool LIVMapper::sync_packages(LidarMeasureGroup &meas)
     meas.lidar_frame_end_time = lidar_frame_end_time;
     meas.pcl_proc_cur = meas.lidar;
     meas.lio_vio_flg = LIO; // process lidar topic, so timestamp should be lidar scan end.
+    meas.roi_point_timing = std::move(lidar_roi_point_timing);
+    meas.has_valid_roi_timing =
+        lidar_has_valid_roi_timing &&
+        meas.roi_point_timing.size() == meas.lidar->points.size();
+    meas.true_roi_time_compensation_requested = lidar_true_roi_time_compensation_requested;
+    meas.roi_time_compensation_applied = false;
+    meas.reconstructed_reference_time_ns = lidar_reference_time_ns;
     meas.measures.push_back(std::move(m));
     // ROS_INFO("ONlY HAS LiDAR and IMU, NO IMAGE!");
     lidar_pushed = false; // sync one whole lidar scan.

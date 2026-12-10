@@ -76,6 +76,7 @@ def generate_launch_description():
     interleaved_map_first_appearance_only = LaunchConfiguration("interleaved_map_first_appearance_only")
     interleaved_abort_on_timing_error = LaunchConfiguration("interleaved_abort_on_timing_error")
     interleaved_abort_on_double_deskew = LaunchConfiguration("interleaved_abort_on_double_deskew")
+    enable_true_roi_time_compensation = LaunchConfiguration("enable_true_roi_time_compensation")
     camera_param_ready_delay = LaunchConfiguration("camera_param_ready_delay")
     effective_mode_params_file = PythonExpression([
         "'", mode_params_file, "' if '", mode_params_file, "' != '' else '", default_params, "'"
@@ -89,6 +90,9 @@ def generate_launch_description():
             name="laserMapping",
             output="screen",
             parameters=[
+                # rcl applies repeated parameter files from left to right; the
+                # last value wins. Keep the precedence explicit:
+                # launch-time overrides > mode YAML > base YAML.
                 params_file,
                 effective_mode_params_file,
                 {
@@ -141,6 +145,7 @@ def generate_launch_description():
                     "interleaved_map_first_appearance_only": ParameterValue(interleaved_map_first_appearance_only, value_type=bool),
                     "interleaved_abort_on_timing_error": ParameterValue(interleaved_abort_on_timing_error, value_type=bool),
                     "interleaved_abort_on_double_deskew": ParameterValue(interleaved_abort_on_double_deskew, value_type=bool),
+                    "enable_true_roi_time_compensation": ParameterValue(enable_true_roi_time_compensation, value_type=bool),
                 },
             ],
         )
@@ -201,7 +206,8 @@ def generate_launch_description():
         DeclareLaunchArgument("interleaved_map_first_appearance_only", default_value="true"), # 同一 segment 只允许首次入图。
         DeclareLaunchArgument("interleaved_abort_on_timing_error", default_value="true"), # reconstructed frame 时间 sanity fail 时丢弃该帧。
         DeclareLaunchArgument("interleaved_abort_on_double_deskew", default_value="true"), # raw-to-recon-ref 保护开关，当前仅日志约束。
-        DeclareLaunchArgument("camera_param_ready_delay", default_value="1.0"),          # 黑板参数节点启动后，额外等待多久再拉起主节点，避免远端参数服务竞态。
+        DeclareLaunchArgument("enable_true_roi_time_compensation", default_value="false"), # 默认关闭；M1/M2/M4 strict ROI deskew smoke 显式开启。
+        DeclareLaunchArgument("camera_param_ready_delay", default_value="3.0"),          # Jetson 上 DDS 服务发现较慢；给黑板参数服务留出稳定可见时间。
 
         # 相机参数黑板。
         # vikit 会从这个固定节点名读取内参，所以名字必须保持 `parameter_blackboard`。

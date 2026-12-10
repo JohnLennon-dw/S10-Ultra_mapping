@@ -171,6 +171,7 @@
     interleaved_map_first_appearance_only: true
     interleaved_abort_on_timing_error: true
     interleaved_abort_on_double_deskew: true
+    enable_true_roi_time_compensation: false                # true 时要求 ROI timing sidecar 完整；仅与 enable_roi_undistortion 同开时启用严格 ROI 时间补偿。
 
     # 局部地图滑窗。
     # 在短距离室内调试阶段，建议先关闭，等基线稳定后再考虑打开。
