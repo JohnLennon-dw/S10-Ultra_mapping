@@ -308,6 +308,12 @@ install(
 if(BUILD_TESTING)
   find_package(ament_cmake_gtest REQUIRED)
 
+  ament_add_gtest(test_mid360_input test/test_mid360_input.cpp)
+  if(TARGET test_mid360_input)
+    target_link_libraries(test_mid360_input pre ${PCL_LIBRARIES})
+    ament_target_dependencies(test_mid360_input ${dependencies})
+  endif()
+
   ament_add_gtest(test_point_time_assessment
     test/test_point_time_assessment.cpp
   )

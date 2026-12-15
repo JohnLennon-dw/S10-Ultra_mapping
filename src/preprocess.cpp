@@ -12,6 +12,8 @@ which is included as part of this source code package.
 
 #include "preprocess.h"
 #include <algorithm>
+#include <cmath>
+#include <stdexcept>
 #include <cstdint>
 #include <cstring>
 #include <sstream>
@@ -200,6 +202,8 @@ Preprocess::~Preprocess() {}
 
 void Preprocess::set(bool feat_en, int lid_type, double bld, int pfilt_num)
 {
+  if (feat_en && (lid_type == MID360_CUSTOM || lid_type == MID360_POINTCLOUD2))
+    throw std::invalid_argument("MID-360 direct-point path requires feature_extract_enabled=false");
   feature_enabled = feat_en;
   lidar_type = lid_type;
   blind = bld;
@@ -240,7 +244,10 @@ void Preprocess::configurePointCloud2Layout(const std::string &x_field,
 
 void Preprocess::process(const livox_ros_driver2::msg::CustomMsg::SharedPtr &msg, PointCloudXYZI::Ptr &pcl_out)
 {
-  avia_handler(msg);
+  if (lidar_type == MID360_CUSTOM || lidar_type == MID360_POINTCLOUD2)
+    mid360_handler(msg);
+  else
+    avia_handler(msg);
   *pcl_out = pl_surf;
 }
 
@@ -282,6 +289,40 @@ void Preprocess::process(const sensor_msgs::msg::PointCloud2::ConstSharedPtr &ms
     break;
   }
   *pcl_out = pl_surf;
+}
+
+// MID-360: preserve the physical point offsets. Unlike the legacy Avia path,
+ // never synthesize offsets from a nominal point rate or stretch a scan.
+void Preprocess::mid360_handler(const livox_ros_driver2::msg::CustomMsg::SharedPtr &msg)
+{
+  pl_surf.clear();
+  pl_corn.clear();
+  pl_full.clear();
+  if (!msg || msg->point_num != msg->points.size() || N_SCANS != 4) return;
+  pl_surf.reserve(msg->points.size());
+  std::size_t valid_num = 0;
+  for (const auto &p : msg->points)
+  {
+    // Match upstream FAST-LIVO2's direct (non-feature) line/count filtering:
+    // no added tag rejection. A non-finite coordinate is not a valid point.
+    if (p.line >= N_SCANS || !std::isfinite(p.x) || !std::isfinite(p.y) ||
+        !std::isfinite(p.z)) continue;
+    ++valid_num;
+    if (valid_num % static_cast<std::size_t>(std::max(1, point_filter_num)) != 0) continue;
+    const double range2 = double(p.x) * p.x + double(p.y) * p.y + double(p.z) * p.z;
+    if (range2 < blind_sqr) continue;
+    PointType point{};
+    point.x = p.x;
+    point.y = p.y;
+    point.z = p.z;
+    point.intensity = p.reflectivity;
+    point.curvature = static_cast<float>(double(p.offset_time) * 1e-6); // ns -> ms
+    pl_surf.push_back(point);
+  }
+  // The estimator reads the final retained offset as the scan end.
+  // Sorting changes ordering, not timestamps or the thinning selection.
+  std::stable_sort(pl_surf.points.begin(), pl_surf.points.end(),
+                   [](const PointType &a, const PointType &b) { return a.curvature < b.curvature; });
 }
 
 void Preprocess::avia_handler(const livox_ros_driver2::msg::CustomMsg::SharedPtr &msg)

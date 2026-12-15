@@ -11,6 +11,7 @@ which is included as part of this source code package.
 */
 
 #include "LIVMapper.h"
+#include "fast_livo/sensor_bridge/mid360_pointcloud2.h"
 #include "fast_livo/data_contract/frame_convention.h"
 #include "fast_livo/runtime/sync_decision.h"
 #include "fast_livo/sensor_bridge/ros_input_adapter.h"
@@ -1085,7 +1086,9 @@ void LIVMapper::initializeFiles()
 void LIVMapper::initializeSubscribersAndPublishers(rclcpp::Node::SharedPtr &node, image_transport::ImageTransport &it_)
 {
   const auto sensor_qos = rclcpp::SensorDataQoS().keep_last(static_cast<std::size_t>(sensor_qos_depth));
-  if (p_pre->lidar_type == AVIA) {
+  if (p_pre->lidar_type == MID360_POINTCLOUD2) {
+    sub_pcl = this->node->create_subscription<sensor_msgs::msg::PointCloud2>(lid_topic, sensor_qos, std::bind(&LIVMapper::mid360_pcl_cbk, this, std::placeholders::_1));
+  } else if (p_pre->lidar_type == AVIA || p_pre->lidar_type == MID360_CUSTOM) {
     sub_pcl = this->node->create_subscription<livox_ros_driver2::msg::CustomMsg>(lid_topic, sensor_qos, std::bind(&LIVMapper::livox_pcl_cbk, this, std::placeholders::_1));
   } else {
     sub_pcl = this->node->create_subscription<sensor_msgs::msg::PointCloud2>(lid_topic, sensor_qos, std::bind(&LIVMapper::standard_pcl_cbk, this, std::placeholders::_1));
@@ -2175,6 +2178,20 @@ void LIVMapper::standard_pcl_cbk(const sensor_msgs::msg::PointCloud2::ConstShare
   sig_buffer.notify_all();
 }
 
+void LIVMapper::mid360_pcl_cbk(const sensor_msgs::msg::PointCloud2::ConstSharedPtr &msg)
+{
+  if (!canUseRos() || !lidar_en) return;
+  auto converted = std::make_shared<livox_ros_driver2::msg::CustomMsg>();
+  std::string error;
+  if (!fast_livo::sensor_bridge::ConvertMid360PointCloud2(*msg, *converted, error))
+  {
+    RCLCPP_ERROR_THROTTLE(this->node->get_logger(), *this->node->get_clock(), 2000,
+                          "MID-360 PointCloud2 rejected: %s", error.c_str());
+    return;
+  }
+  livox_pcl_cbk(converted);
+}
+
 void LIVMapper::livox_pcl_cbk(const livox_ros_driver2::msg::CustomMsg::ConstSharedPtr &msg_in)
 {
   if (!canUseRos()) return;
@@ -2186,7 +2203,8 @@ void LIVMapper::livox_pcl_cbk(const livox_ros_driver2::msg::CustomMsg::ConstShar
   //   sync_jump_flag = true;
   //   msg->header.stamp = rclcpp::Time().fromSec(last_timestamp_lidar + 0.1);
   // }
-  double cur_head_time = stamp2Sec(msg->header.stamp);
+  const bool mid360 = p_pre->lidar_type == MID360_CUSTOM || p_pre->lidar_type == MID360_POINTCLOUD2;
+  double cur_head_time = stamp2Sec(msg->header.stamp) + (mid360 ? lidar_time_offset : 0.0);
   if (log_sensor_timestamps)
   {
     RCLCPP_INFO(this->node->get_logger(), "Get LiDAR, its header time: %.6f", cur_head_time);
@@ -2194,8 +2212,8 @@ void LIVMapper::livox_pcl_cbk(const livox_ros_driver2::msg::CustomMsg::ConstShar
   PointCloudXYZI::Ptr ptr(new PointCloudXYZI());
   p_pre->process(msg, ptr);
 
-  if (!ptr || ptr->empty()) {
-    RCLCPP_ERROR(this->node->get_logger(), "Received an empty point cloud");
+  if (!ptr || ptr->empty() || (mid360 && ptr->size() < 2)) {
+    RCLCPP_ERROR(this->node->get_logger(), "Received an empty or insufficient point cloud");
     return;
   }
 
